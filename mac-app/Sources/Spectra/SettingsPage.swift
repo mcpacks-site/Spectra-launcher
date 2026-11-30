@@ -175,6 +175,7 @@ struct SettingsView: View {
                     FieldLabel(text: "Updates")
                     Text("Spectra \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev")")
                         .font(.system(size: 13)).foregroundStyle(T.dim)
+                    Button("What's new in this version") { store.showWhatsNewNow() }.glassButton().controlSize(.large)
                     if let updater = Locate.updater() {
                         Button("Check for updates") {
                             NSWorkspace.shared.openApplication(at: updater, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }

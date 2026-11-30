@@ -17,6 +17,8 @@ struct Instance: Identifiable, Hashable {
     var jvmArgs: String
     var favorite: Bool
     var group: String
+    var packTracked: Bool
+    var profileCount: Int
 
     init(_ d: [String: Any]) {
         id = d["id"] as? String ?? UUID().uuidString
@@ -34,6 +36,8 @@ struct Instance: Identifiable, Hashable {
         jvmArgs = d["jvm_args"] as? String ?? ""
         favorite = (d["favorite"] as? NSNumber)?.boolValue ?? false
         group = d["group"] as? String ?? ""
+        packTracked = (d["pack_tracked"] as? NSNumber)?.boolValue ?? false
+        profileCount = (d["profiles"] as? NSNumber)?.intValue ?? 0
     }
 
     var playtimeText: String {
@@ -261,6 +265,7 @@ struct CrashAnalysis {
     var issues: [String]
     var suspects: [CrashSuspect]
     var report: String?
+    var fixes: [LaunchFix] = []
 }
 
 enum InstTab: String, CaseIterable, Identifiable {
@@ -319,13 +324,18 @@ final class Store: ObservableObject {
     @Published var instanceSort: InstanceSort = .name
     @Published var crash: CrashInfo?
     @Published var pendingLaunch: PendingLaunch?
+    @Published var packUpdates: [String: PackUpdate] = [:]
+    @Published var profiles: [ModProfile] = []
+    @Published var worldInfos: [String: WorldInfo] = [:]
+    @Published var accountSkins: [String: String] = (UserDefaults.standard.dictionary(forKey: "spectra.skins") as? [String: String]) ?? [:]
+    @Published var whatsNew: WhatsNew?
     @Published var analysis: CrashAnalysis?
     @Published var servers: [ServerEntry] = []
     @Published var autoBackup = true
     @Published var backupsKeep = 3
     @Published var presenceOn = false
     @Published var discordSet = false
-    private var launchingID = ""
+    var launchingID = ""
     @Published var modUpdates: [ModUpdate] = []
     @Published var modCheckDone = false
     @Published var checkingUpdates = false
@@ -557,7 +567,7 @@ final class Store: ObservableObject {
         runBusy("Installing \(pack.title)…", ["install-pack", "--source", pack.source, pack.rawID])
     }
 
-    private func runBusy(_ label: String, _ args: [String]) {
+    func runBusy(_ label: String, _ args: [String]) {
         busy = true
         busyLabel = label
         progress = nil
@@ -1024,8 +1034,13 @@ extension Store {
             let ev = try await core.call(["crash-analyze", id])
             guard let e = ev.first(where: { $0.type == "crash_analysis" }) else { return }
             let issues = e.list("issues").compactMap { $0["message"] as? String }
+            let fixes = e.list("issues").flatMap { issue in
+                (issue["fixes"] as? [[String: Any]] ?? []).map {
+                    LaunchFix(label: $0["label"] as? String ?? "Fix", args: $0["args"] as? [String] ?? [])
+                }
+            }
             analysis = CrashAnalysis(issues: issues, suspects: e.list("suspects").map(CrashSuspect.init),
-                                     report: e.raw["report"] as? String)
+                                     report: e.raw["report"] as? String, fixes: fixes)
         } catch { /* the plain crash card still shows */ }
     }
 

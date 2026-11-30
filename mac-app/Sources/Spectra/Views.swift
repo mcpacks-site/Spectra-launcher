@@ -65,6 +65,8 @@ struct RootView: View {
         .sheet(item: $store.draft) { SkinMakerView(ed: $0) }
         .sheet(item: $store.crash) { CrashSheet(info: $0) }
         .sheet(item: $store.pendingLaunch) { LaunchCheckSheet(pending: $0) }
+        .sheet(item: $store.whatsNew) { WhatsNewSheet(info: $0) }
+        .task { store.checkWhatsNew() }
         .onDrop(of: [.fileURL], isTargeted: $dropping) { providers in
             var took = false
             for p in providers {
@@ -281,6 +283,8 @@ struct AccountChip: View {
         HStack(spacing: 10) {
             if store.account == nil {
                 Image(systemName: "person.crop.circle").font(.system(size: 30)).foregroundStyle(Color.primary.opacity(0.85))
+            } else if let id = store.account?.id, let path = store.accountSkins[id] {
+                SkinHead(path: path, size: 34).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             } else {
                 SteveFace(size: 34)
             }
@@ -295,6 +299,7 @@ struct AccountChip: View {
         .onTapGesture {
             if store.account == nil { store.startSignIn() } else { showMenu = true }
         }
+        .task(id: store.accounts.map(\.id)) { if store.account != nil { await store.loadAccountSkins() } }
         .popover(isPresented: $showMenu, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(store.accounts) { a in
@@ -302,10 +307,15 @@ struct AccountChip: View {
                         store.switchAccount(a)
                         showMenu = false
                     } label: {
-                        HStack {
-                            Image(systemName: a.id == store.account?.id ? "checkmark.circle.fill" : "circle")
+                        HStack(spacing: 10) {
+                            if let path = store.accountSkins[a.id] {
+                                SkinHead(path: path, size: 26).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            } else {
+                                SteveFace(size: 26)
+                            }
                             Text(a.username)
                             Spacer()
+                            if a.id == store.account?.id { Image(systemName: "checkmark.circle.fill").foregroundStyle(T.accent) }
                         }
                         .padding(.horizontal, 10).padding(.vertical, 6).contentShape(Rectangle())
                     }
@@ -390,6 +400,7 @@ struct HomeView: View {
                             StatCard(label: "MODS INSTALLED", value: "\(inst.mods)")
                             StatCard(label: "MEMORY", value: "\(inst.ramGB) GB")
                         }
+                        PackUpdateCard(inst: inst)
                         ScreenshotsCard(inst: inst, limit: 4)
                     case .mods: ContentTab(inst: inst, kind: "mods")
                     case .packs: ContentTab(inst: inst, kind: "resourcepack")
@@ -397,7 +408,7 @@ struct HomeView: View {
                     case .datapacks: ContentTab(inst: inst, kind: "datapack")
                     case .servers: ServersTab(inst: inst)
                     case .worlds: WorldsTab(inst: inst)
-                    case .screenshots: ScreenshotsCard(inst: inst, limit: 200)
+                    case .screenshots: ScreenshotGallery(inst: inst)
                     }
                     Text("Not an official Minecraft product. Not affiliated with Mojang or Microsoft.")
                         .font(.system(size: 11)).foregroundStyle(T.dim.opacity(0.8))
@@ -971,7 +982,7 @@ struct CrashSheet: View {
             Label("\(info.name) closed unexpectedly", systemImage: "exclamationmark.triangle.fill")
                 .font(.title3.bold())
             Text("Exit code \(info.code). \(hint)").foregroundStyle(.secondary)
-            if let a = store.analysis, !(a.issues.isEmpty && a.suspects.isEmpty) {
+            if let a = store.analysis, !(a.issues.isEmpty && a.suspects.isEmpty && a.fixes.isEmpty) {
                 VStack(alignment: .leading, spacing: 8) {
                     Label("What Spectra found", systemImage: "wand.and.stars").font(.system(size: 13, weight: .semibold))
                     ForEach(a.issues, id: \.self) { Text("• \($0)").font(.callout) }
@@ -984,6 +995,9 @@ struct CrashSheet: View {
                             Spacer()
                             Button("Turn off") { store.disableSuspect(s) }.controlSize(.small)
                         }
+                    }
+                    ForEach(a.fixes, id: \.self) { f in
+                        Button(f.label) { store.applyCrashFix(f) }.glassButton(prominent: true).controlSize(.small)
                     }
                     Text("Best guesses from the crash report, not certainties.").font(.caption2).foregroundStyle(.secondary)
                 }

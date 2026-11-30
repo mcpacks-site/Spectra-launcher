@@ -130,6 +130,7 @@ struct ContentTab: View {
                         .glassButton(prominent: true).controlSize(.small)
                 }
                 Spacer()
+                ProfilesMenu(inst: inst)
             }
             if store.modCheckDone && store.modUpdates.isEmpty {
                 Text("Everything Spectra installed is up to date.").font(.caption).foregroundStyle(T.dim)
@@ -226,8 +227,25 @@ struct WorldsTab: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(w.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                                     Text("\(bytes(w.size))  ·  \(dateText(w.played))").font(.caption).foregroundStyle(T.dim)
+                                    if let info = store.worldInfos[w.name], !info.summary.isEmpty {
+                                        Text(info.summary).font(.caption).foregroundStyle(T.dim).lineLimit(1)
+                                    }
                                 }
                                 Spacer()
+                                Menu {
+                                    Button("Rename…") { store.renameWorld(inst, w) }
+                                    if let seed = store.worldInfos[w.name]?.seed {
+                                        Button("Copy seed (\(seed))") {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(String(seed), forType: .string)
+                                        }
+                                    }
+                                    Button("Show in Finder") {
+                                        NSWorkspace.shared.open(URL(fileURLWithPath: store.root).appendingPathComponent("instances")
+                                            .appendingPathComponent(inst.id).appendingPathComponent("minecraft/saves/\(w.name)"))
+                                    }
+                                } label: { Image(systemName: "ellipsis") }
+                                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                                 Button("Back up") { store.backupWorld(inst, w) }.glassButton(prominent: true).controlSize(.small)
                                 Button(role: .destructive) { store.deleteWorld(inst, w) } label: { Image(systemName: "trash") }
                                     .glassButton().controlSize(.small)
@@ -255,6 +273,7 @@ struct WorldsTab: View {
                                     Text("\(bytes(b.size))  ·  \(dateText(b.created))").font(.caption).foregroundStyle(T.dim)
                                 }
                                 Spacer()
+                                Button("Restore as copy") { store.restoreAsCopy(inst, b) }.glassButton().controlSize(.small)
                                 Button("Restore") { store.restoreBackup(inst, b) }.glassButton().controlSize(.small)
                             }
                             .padding(10)
@@ -269,7 +288,7 @@ struct WorldsTab: View {
             .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).glass(cornerRadius: 22)
         }
         .frame(height: 440)
-        .task(id: inst.id) { await store.loadWorlds(inst) }
+        .task(id: inst.id) { await store.loadWorlds(inst); await store.loadWorldInfos(inst) }
     }
 }
 

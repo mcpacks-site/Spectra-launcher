@@ -83,3 +83,10 @@ signing, so this path is the part most worth testing on a clean Mac.)
 - **Mod list sharing**: copy a short code (or save a file) with just the mods, and a friend imports it from the import menu.
 - **Account switcher**: click the account chip to pick between signed-in accounts.
 - **Voice chat mods** (Simple Voice Chat etc.): the app now declares microphone access so macOS can ask for permission.
+- **Modpack updates**: packs installed from Modrinth show an update card on the instance Overview. Updating keeps worlds, screenshots and options, backs up worlds first, and saves a copy of replaced mods/config in `pack-backups`. (CurseForge packs aren't tracked.)
+- **Mod profiles** (Mods tab > Profiles): save and switch named sets of enabled mods.
+- **Screenshot gallery** with a full-size viewer; **world tools** (game mode, seed, rename, restore as copy).
+- **Crash card** offers "Use N GB and retry" after an out-of-memory crash.
+- **Faster launches**: verified files are remembered (`verified.json`), natives are unpacked once, Fabric API is checked at most daily.
+- **What's new** window after an update, from `CHANGELOG.md` (add a `## x.y.z` section for every release; it is bundled into the app).
+- **Windows/Linux update check**: the Python launcher reads `desktop-latest.json` from the latest release (published by the workflow from `APP_VERSION` in `fabric_launcher.py`, so bump that number each release) and shows a notice with a button to the release page. It never downloads or installs anything by itself.

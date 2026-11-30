@@ -132,6 +132,7 @@ PLIST
 APP="$OUT/Spectra.app"
 make_bundle "$APP" Spectra "Spectra" "site.mcpacks.spectra.mac" "$VERSION"
 cp "$CORE" "$APP/Contents/Resources/fabric_launcher.py"
+cp CHANGELOG.md "$APP/Contents/Resources/CHANGELOG.md"
 
 for pair in $PY_ARCHS; do
   src="${pair%%:*}"; dst="python-${pair##*:}"
