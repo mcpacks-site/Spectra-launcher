@@ -334,6 +334,7 @@ struct Thumb: View {
     }
 }
 
+@MainActor
 func screenshotFolder(_ store: Store, _ inst: Instance) -> URL {
     URL(fileURLWithPath: store.root).appendingPathComponent("instances")
         .appendingPathComponent(inst.id).appendingPathComponent("minecraft/screenshots")
