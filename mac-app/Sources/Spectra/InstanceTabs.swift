@@ -1,11 +1,11 @@
 import SwiftUI
 import AppKit
 
-private func bytes(_ n: Int) -> String {
+func bytes(_ n: Int) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
 }
 
-private func dateText(_ t: Int) -> String {
+func dateText(_ t: Int) -> String {
     let f = DateFormatter()
     f.dateStyle = .medium
     f.timeStyle = .short
@@ -36,6 +36,7 @@ struct ContentTab: View {
     @State private var hits: [Pack] = []
     @State private var searching = false
     @State private var world = ""
+    @State private var showOrder = false
     private var worldArg: String? { kind == "datapack" ? (world.isEmpty ? nil : world) : nil }
 
     private var noun: String { ["mods": "mod", "resourcepack": "resource pack", "shader": "shader pack", "datapack": "datapack"][kind] ?? "item" }
@@ -46,6 +47,7 @@ struct ContentTab: View {
             search
         }
         .frame(height: 470)
+        .sheet(isPresented: $showOrder) { PackOrderSheet(inst: inst) }
         .task(id: "\(inst.id)|\(kind)") {
             hits = []
             if kind == "datapack" {
@@ -90,6 +92,12 @@ struct ContentTab: View {
                 }
             }
             if kind == "mods" { updatesPanel }
+            if kind == "resourcepack" {
+                HStack {
+                    Button("Order and enable…") { showOrder = true }.glassButton().controlSize(.small).disabled(store.running)
+                    Spacer()
+                }
+            }
             ScrollView {
                 LazyVStack(spacing: 6) {
                     ForEach(store.content) { item in
@@ -135,14 +143,7 @@ struct ContentTab: View {
             if store.modCheckDone && store.modUpdates.isEmpty {
                 Text("Everything Spectra installed is up to date.").font(.caption).foregroundStyle(T.dim)
             }
-            ForEach(store.modUpdates) { u in
-                HStack {
-                    Text(u.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                    Text("\(u.current) → \(u.latest)").font(.caption).foregroundStyle(T.dim).lineLimit(1)
-                    Spacer()
-                    Button("Update") { store.updateMods(inst, [u]) }.glassButton().controlSize(.mini)
-                }
-            }
+            ForEach(store.modUpdates) { u in ModUpdateRow(inst: inst, u: u) }
         }
     }
 

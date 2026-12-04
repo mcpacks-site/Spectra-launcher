@@ -19,6 +19,10 @@ struct Instance: Identifiable, Hashable {
     var group: String
     var packTracked: Bool
     var profileCount: Int
+    var preCmd: String
+    var postCmd: String
+    var envText: String
+    var hideLauncher: Bool
 
     init(_ d: [String: Any]) {
         id = d["id"] as? String ?? UUID().uuidString
@@ -38,6 +42,10 @@ struct Instance: Identifiable, Hashable {
         group = d["group"] as? String ?? ""
         packTracked = (d["pack_tracked"] as? NSNumber)?.boolValue ?? false
         profileCount = (d["profiles"] as? NSNumber)?.intValue ?? 0
+        preCmd = d["pre_cmd"] as? String ?? ""
+        postCmd = d["post_cmd"] as? String ?? ""
+        envText = d["env"] as? String ?? ""
+        hideLauncher = (d["hide_launcher"] as? NSNumber)?.boolValue ?? false
     }
 
     var playtimeText: String {
@@ -213,11 +221,15 @@ struct ModUpdate: Identifiable, Hashable {
     let title: String
     let current: String
     let latest: String
+    let version: String
+    let changelog: String
     init(_ d: [String: Any]) {
         id = d["id"] as? String ?? ""
         title = d["title"] as? String ?? id
         current = d["current"] as? String ?? ""
         latest = d["latest"] as? String ?? ""
+        version = d["version"] as? String ?? ""
+        changelog = d["changelog"] as? String ?? ""
     }
 }
 
@@ -329,6 +341,12 @@ final class Store: ObservableObject {
     @Published var worldInfos: [String: WorldInfo] = [:]
     @Published var accountSkins: [String: String] = (UserDefaults.standard.dictionary(forKey: "spectra.skins") as? [String: String]) ?? [:]
     @Published var whatsNew: WhatsNew?
+    @Published var snapshots: [SnapshotInfo] = []
+    @Published var searchHits: [SearchHit] = []
+    @Published var showSearch = false
+    @Published var discoverMC = ""
+    @Published var discoverLoader = ""
+    @Published var discoverSort = "relevance"
     @Published var analysis: CrashAnalysis?
     @Published var servers: [ServerEntry] = []
     @Published var autoBackup = true
@@ -485,7 +503,9 @@ final class Store: ObservableObject {
         case "progress":
             progress = (e.int("done"), e.int("total"), e.str("label"))
             phase = e.str("label")
-        case "running": phase = "Playing"; progress = nil
+        case "running":
+            phase = "Playing"; progress = nil
+            if instances.first(where: { $0.id == launchingID })?.hideLauncher == true { NSApp.hide(nil) }
         case "error": errorMessage = e.str("message")
         case "exit": lastExit = e.int("code")
         default: break
@@ -505,6 +525,7 @@ final class Store: ObservableObject {
         phase = ""
         progress = nil
         launchHandle = nil
+        if NSApp.isHidden { NSApp.unhide(nil); NSApp.activate(ignoringOtherApps: true) }
         refresh()
     }
 
@@ -598,6 +619,12 @@ final class Store: ObservableObject {
         do {
             var args = ["search", "--source", source, "--limit", "40"]
             if !query.trimmingCharacters(in: .whitespaces).isEmpty { args += ["--query", query] }
+            let mc = discoverMC.trimmingCharacters(in: .whitespaces)
+            if source == "modrinth" {
+                if !mc.isEmpty { args += ["--mc", mc] }
+                if !discoverLoader.isEmpty { args += ["--loader", discoverLoader] }
+                args += ["--sort", discoverSort]
+            }
             let events = try await core.call(args)
             if Task.isCancelled { return }
             packs = (events.first(where: { $0.type == "packs" })?.list("packs") ?? []).map(Pack.init)
@@ -618,10 +645,14 @@ final class Store: ObservableObject {
         }
     }
 
-    func update(_ inst: Instance, name: String, ram: Int, icon: String?, java: String = "", jvm: String = "") {
+    func update(_ inst: Instance, name: String, ram: Int, icon: String?, java: String = "", jvm: String = "",
+                launch: (pre: String, post: String, env: String, hide: Bool)? = nil) {
         Task {
             do {
                 var args = ["update", inst.id, "--name", name, "--ram", String(ram), "--java=\(java)", "--jvm=\(jvm)"]
+                if let l = launch {
+                    args += ["--pre=\(l.pre)", "--post=\(l.post)", "--env=\(l.env)", "--hide", l.hide ? "on" : "off"]
+                }
                 if let icon { args += ["--icon", icon] }
                 _ = try await core.call(args)
                 refresh()

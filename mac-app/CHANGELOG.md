@@ -1,5 +1,14 @@
 # Spectra for Mac: what's new
 
+## 1.3.0
+- Snapshots: save and roll back an instance's mods, settings, packs and options (worlds excluded). One is taken automatically before mod updates.
+- Search everything (⌘K): instances, mods, packs, shaders, worlds and servers.
+- Discover filters: loader, Minecraft version and sort order.
+- Launch options per instance: command before/after, environment variables, hide Spectra while playing.
+- Resource pack order and on/off in one list.
+- Mod update changelogs before you confirm.
+- Launching works without a connection (cached version info and your saved sign-in).
+
 ## 1.2.0
 - Modpack updates: packs installed from Modrinth tell you when a newer version is out. Updating keeps your worlds, screenshots and options, backs up your worlds first, and saves a copy of the mods and settings it replaces.
 - Mod profiles: save the current set of mods (on and off) under a name and switch back with one click, from the Profiles menu in the Mods tab.

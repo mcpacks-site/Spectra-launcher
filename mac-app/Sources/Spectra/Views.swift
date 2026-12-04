@@ -66,6 +66,8 @@ struct RootView: View {
         .sheet(item: $store.crash) { CrashSheet(info: $0) }
         .sheet(item: $store.pendingLaunch) { LaunchCheckSheet(pending: $0) }
         .sheet(item: $store.whatsNew) { WhatsNewSheet(info: $0) }
+        .sheet(isPresented: $store.showSearch) { GlobalSearchSheet() }
+        .background(Button("") { store.showSearch = true }.keyboardShortcut("k", modifiers: .command).opacity(0))
         .task { store.checkWhatsNew() }
         .onDrop(of: [.fileURL], isTargeted: $dropping) { providers in
             var took = false
@@ -258,6 +260,11 @@ struct TopBar: View {
                 .glassCapsule()
             }
             Spacer()
+            Button { store.showSearch = true } label: {
+                Image(systemName: "magnifyingglass").font(.system(size: 14, weight: .semibold))
+                    .frame(width: 36, height: 36).glass(cornerRadius: 18, interactive: true)
+            }
+            .buttonStyle(.plain).help("Search everything (⌘K)")
             AccountChip()
         }
     }
@@ -401,6 +408,7 @@ struct HomeView: View {
                             StatCard(label: "MEMORY", value: "\(inst.ramGB) GB")
                         }
                         PackUpdateCard(inst: inst)
+                        SnapshotsCard(inst: inst)
                         ScreenshotsCard(inst: inst, limit: 4)
                     case .mods: ContentTab(inst: inst, kind: "mods")
                     case .packs: ContentTab(inst: inst, kind: "resourcepack")
@@ -706,6 +714,28 @@ struct DiscoverView: View {
                 .pickerStyle(.segmented).labelsHidden().frame(width: 220)
             }
 
+            if store.source == "modrinth" {
+                HStack(spacing: 10) {
+                    Picker("Loader", selection: $store.discoverLoader) {
+                        Text("Any loader").tag("")
+                        Text("Fabric").tag("fabric")
+                        Text("Quilt").tag("quilt")
+                        Text("Forge").tag("forge")
+                        Text("NeoForge").tag("neoforge")
+                    }.frame(width: 150)
+                    TextField("Minecraft version, e.g. 1.21.1", text: $store.discoverMC)
+                        .textFieldStyle(.roundedBorder).frame(width: 210)
+                    Picker("Sort", selection: $store.discoverSort) {
+                        Text("Relevance").tag("relevance")
+                        Text("Downloads").tag("downloads")
+                        Text("Follows").tag("follows")
+                        Text("Recently updated").tag("updated")
+                        Text("Newest").tag("newest")
+                    }.frame(width: 190)
+                    Spacer()
+                }
+            }
+
             if store.source == "curseforge" && !store.hasCurseForgeKey {
                 VStack(spacing: 10) {
                     Text("CurseForge needs your own free API key.").font(.headline)
@@ -723,7 +753,7 @@ struct DiscoverView: View {
                 }
             }
         }
-        .task(id: "\(store.source)|\(store.query)") {
+        .task(id: "\(store.source)|\(store.query)|\(store.discoverLoader)|\(store.discoverMC)|\(store.discoverSort)") {
             try? await Task.sleep(nanoseconds: 350_000_000)
             if Task.isCancelled { return }
             if store.source == "curseforge" && !store.hasCurseForgeKey { return }
@@ -913,6 +943,10 @@ struct EditInstanceSheet: View {
     @State private var icon: String?
     @State private var java = ""
     @State private var jvm = ""
+    @State private var pre = ""
+    @State private var post = ""
+    @State private var envText = ""
+    @State private var hide = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -943,11 +977,13 @@ struct EditInstanceSheet: View {
                 Text("Extra JVM arguments (optional)").font(.caption).foregroundStyle(.secondary).padding(.top, 4)
                 TextField("-XX:+UseZGC", text: $jvm).textFieldStyle(.roundedBorder)
             }
+            LaunchOptionsFields(pre: $pre, post: $post, env: $envText, hide: $hide)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    store.update(inst, name: name, ram: ram, icon: icon, java: java, jvm: jvm)
+                    store.update(inst, name: name, ram: ram, icon: icon, java: java, jvm: jvm,
+                                 launch: (pre, post, envText, hide))
                     dismiss()
                 }
                 .glassButton(prominent: true).keyboardShortcut(.defaultAction)
@@ -956,7 +992,10 @@ struct EditInstanceSheet: View {
         }
         .padding(26)
         .frame(width: 460)
-        .onAppear { name = inst.name; ram = inst.ramGB; java = inst.java; jvm = inst.jvmArgs }
+        .onAppear {
+            name = inst.name; ram = inst.ramGB; java = inst.java; jvm = inst.jvmArgs
+            pre = inst.preCmd; post = inst.postCmd; envText = inst.envText; hide = inst.hideLauncher
+        }
     }
 }
 
