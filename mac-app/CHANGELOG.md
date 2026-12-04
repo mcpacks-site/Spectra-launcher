@@ -1,5 +1,10 @@
 # Spectra for Mac: what's new
 
+## 1.4.0
+- Servers: host your own Minecraft server. Pick Vanilla, Fabric or Paper and Spectra downloads the official server software, installs the right Java, and runs it in the background. Start and stop it, watch the live console, send commands, and change its settings. Servers keep running if you close Spectra.
+- Live status for servers you host (players online).
+- Core additions shared with the Windows/Linux launcher: server status pings, mod compatibility check, and instance sync through a folder.
+
 ## 1.3.0
 - Snapshots: save and roll back an instance's mods, settings, packs and options (worlds excluded). One is taken automatically before mod updates.
 - Search everything (⌘K): instances, mods, packs, shaders, worlds and servers.

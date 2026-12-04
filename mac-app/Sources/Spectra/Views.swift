@@ -25,6 +25,7 @@ struct RootView: View {
                         case .library: LibraryView()
                         case .discover: DiscoverView()
                         case .skins: SkinsView()
+                        case .servers: HostingView()
                         case .cursor: CursorView()
                         case .console: ConsoleView()
                         case .settings: SettingsView()

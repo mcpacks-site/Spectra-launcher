@@ -287,7 +287,7 @@ enum InstTab: String, CaseIterable, Identifiable {
 }
 
 enum Tab: String, CaseIterable, Identifiable {
-    case home = "Home", library = "Library", discover = "Discover", skins = "Skins", cursor = "Cursor", console = "Console", settings = "Settings"
+    case home = "Home", library = "Library", discover = "Discover", skins = "Skins", servers = "Servers", cursor = "Cursor", console = "Console", settings = "Settings"
     var id: String { rawValue }
 }
 
