@@ -38,6 +38,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import socket
 import uuid
 import webbrowser
 import zipfile
@@ -68,7 +69,7 @@ except ImportError:      # Tk is not installed: the command-line mode (--cli) st
 # --------------------------------------------------------------------------
 APP_NAME = "Spectra Launcher"
 APP_SLUG = "SpectraLauncher"
-APP_VERSION = "2.1"
+APP_VERSION = "2.4"
 CLIENT_ID = "952311fd-b915-41d2-8183-9c3b425d7d3c"
 UA = f"{APP_SLUG}/{APP_VERSION} (open-source launcher)"
 MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
@@ -208,8 +209,38 @@ def http_get(url, timeout=60):
     raise IOError(f"Failed to download {url}: {last}")
 
 
+_CACHEABLE_HOSTS = ("piston-meta.mojang.com", "launchermeta.mojang.com", "meta.fabricmc.net", "meta.quiltmc.org",
+                    "piston-data.mojang.com")
+_NET_DOWN_UNTIL = 0.0
+
+
 def get_json(url):
-    return json.loads(http_get(url, 30))
+    """GET json. Version and loader metadata is remembered, so an installed game still starts when the
+    connection is down (and starts quickly: after one failure we stop waiting on the network for a minute)."""
+    global _NET_DOWN_UNTIL
+    host = urllib.parse.urlparse(url).hostname or ""
+    cache = None
+    if host in _CACHEABLE_HOSTS:
+        cache = ROOT / "cache" / (hashlib.sha1(url.encode()).hexdigest() + ".json")
+        if time.time() < _NET_DOWN_UNTIL and cache.is_file():
+            return json.loads(cache.read_text("utf-8"))
+    try:
+        text = http_get(url, 30)
+        data = json.loads(text)
+    except Exception:  # noqa: BLE001
+        if cache is not None and cache.is_file():
+            _NET_DOWN_UNTIL = time.time() + 60
+            return json.loads(cache.read_text("utf-8"))
+        raise
+    if cache is not None:
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_suffix(".tmp")
+            tmp.write_text(text if isinstance(text, str) else text.decode("utf-8"), "utf-8")
+            os.replace(tmp, cache)
+        except OSError:
+            pass
+    return data
 
 
 def http_json(url, data=None, form=False, headers=None, timeout=30):
@@ -246,12 +277,70 @@ def sha1_of(path):
     return h.hexdigest()
 
 
+_VERIFIED = None
+_VERIFIED_LOCK = threading.Lock()
+_VERIFIED_DIRTY = False
+
+
+def _verified_load():
+    global _VERIFIED
+    if _VERIFIED is None:
+        try:
+            data = json.loads((ROOT / "verified.json").read_text("utf-8"))
+            _VERIFIED = data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            _VERIFIED = {}
+    return _VERIFIED
+
+
+def _verified_ok(dest, sha1):
+    """Already hashed once and the file hasn't changed since (same size and modification time)?"""
+    try:
+        st = dest.stat()
+        with _VERIFIED_LOCK:
+            return _verified_load().get(str(dest)) == [st.st_size, st.st_mtime_ns, sha1]
+    except OSError:
+        return False
+
+
+def _verified_mark(dest, sha1):
+    global _VERIFIED_DIRTY
+    try:
+        st = dest.stat()
+    except OSError:
+        return
+    with _VERIFIED_LOCK:
+        _verified_load()[str(dest)] = [st.st_size, st.st_mtime_ns, sha1]
+        _VERIFIED_DIRTY = True
+
+
+def flush_verified():
+    global _VERIFIED_DIRTY
+    with _VERIFIED_LOCK:
+        if not _VERIFIED_DIRTY or _VERIFIED is None:
+            return
+        data = _VERIFIED
+        if len(data) > 60000:          # keep the file small; entries are cheap to rebuild
+            for k in list(data)[:len(data) - 40000]:
+                del data[k]
+        try:
+            tmp = ROOT / "verified.json.tmp"
+            tmp.write_text(json.dumps(data), "utf-8")
+            os.replace(tmp, ROOT / "verified.json")
+            _VERIFIED_DIRTY = False
+        except OSError:
+            pass
+
+
 def download(url, dest, sha1=None, size=None):
     """Download url -> dest unless a valid copy exists. Returns True if downloaded."""
     dest = Path(dest)
     if dest.exists():
         if sha1:
+            if _verified_ok(dest, sha1):
+                return False
             if sha1_of(dest) == sha1:
+                _verified_mark(dest, sha1)
                 return False
         elif size is None or dest.stat().st_size == size:
             return False
@@ -262,6 +351,8 @@ def download(url, dest, sha1=None, size=None):
     tmp = dest.with_name(dest.name + ".part")
     tmp.write_bytes(data)
     tmp.replace(dest)
+    if sha1:
+        _verified_mark(dest, sha1)
     return True
 
 
@@ -633,7 +724,8 @@ def install_mrpack(path, log, progress=None):
         files = [f for f in idx.get("files", []) if (f.get("env") or {}).get("client") != "unsupported"]
         inst = {"id": new_instance_id(name), "name": name, "version": mc, "loader": loader,
                 "ram_gb": 6 if len(files) > 60 else 4, "java": "", "jvm_args": "", "auto_fabric_api": False,
-                "mods": {}, "modpack": {"name": name, "version": idx.get("versionId", "")}}
+                "mods": {}, "modpack": {"name": name, "version": idx.get("versionId", ""),
+                                        "files": [f["path"] for f in files]}}
         if lv:
             inst["loader_version"] = lv
         gdir = game_dir_of(inst)
@@ -668,6 +760,10 @@ def install_mrpack(path, log, progress=None):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with z.open(info) as src, open(dest, "wb") as out:
                         shutil.copyfileobj(src, out)
+    found = modrinth_lookup_by_file(path)
+    if found:
+        inst["modpack"].update(source="modrinth", project=found["project"], version_id=found["version_id"],
+                               version_number=found["version_number"])
     save_instance(inst)
     log(f"Modpack '{name}' is ready.")
     return inst
@@ -683,7 +779,11 @@ def install_modrinth_pack(project, log, progress=None):
         raise IOError("This modpack is not in the Modrinth (.mrpack) format.")
     dest = ROOT / "packs" / f["filename"]
     download(f["url"], dest, f["hashes"].get("sha1"), f.get("size"))
-    return install_mrpack(dest, log, progress)
+    inst = install_mrpack(dest, log, progress)
+    inst["modpack"].update(source="modrinth", project=project, version_id=pick["id"],
+                           version_number=pick.get("version_number", ""))
+    save_instance(inst)
+    return inst
 
 
 # --------------------------------------------------------------------------
@@ -1232,6 +1332,7 @@ class Core:
                 done += 1
                 if done % 5 == 0 or done == total:
                     self.progress(done, total, label)
+        flush_verified()
 
     def ensure_java(self, required, user_path):
         def fits(m):                       # what a Java *you* pick is allowed to be
@@ -1413,7 +1514,13 @@ class Core:
 
         natives_dir = vdir / "natives"
         natives_dir.mkdir(parents=True, exist_ok=True)
-        for jar, excludes in natives:
+        stamp_file = natives_dir / ".spectra-stamp"
+        stamp = json.dumps([[str(j), j.stat().st_size] for j, _ in natives])
+        try:
+            fresh_natives = stamp_file.read_text("utf-8") == stamp
+        except OSError:
+            fresh_natives = False
+        for jar, excludes in ([] if fresh_natives else natives):
             with zipfile.ZipFile(jar) as z:
                 for n in z.namelist():
                     if n.endswith("/") or any(n.startswith(e) for e in excludes):
@@ -1422,6 +1529,8 @@ class Core:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with z.open(n) as src, open(target, "wb") as dst:
                         shutil.copyfileobj(src, dst)
+        if not fresh_natives:
+            stamp_file.write_text(stamp, "utf-8")
 
         ai = vanilla["assetIndex"]
         idx_path = ASSETS / "indexes" / f"{ai['id']}.json"
@@ -1446,11 +1555,14 @@ class Core:
                 if not out.exists():
                     out.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(ASSETS / "objects" / o["hash"][:2] / o["hash"], out)
-        if loader == "fabric" and inst.get("auto_fabric_api", True):
+        recent = time.time() - float(inst.get("fabric_api_checked", 0)) < 86400
+        have_api = any(p.name.startswith("fabric-api") for p in (game_dir / "mods").glob("*.jar")) if (game_dir / "mods").is_dir() else False
+        if loader == "fabric" and inst.get("auto_fabric_api", True) and not (recent and have_api):
             self.log("Checking Fabric API...")
             inst.setdefault("mods", {})
             try:
                 install_project(mc, FABRIC_API_SLUG, game_dir / "mods", inst["mods"], self.log, loader="fabric")
+                inst["fabric_api_checked"] = time.time()
             except Exception as e:  # noqa: BLE001
                 self.log(f"WARNING: could not update Fabric API: {e}")
 
@@ -1602,13 +1714,25 @@ def _pick(cands, fallback):
     return next((f for f in cands if f in fams), fallback)
 
 
+UI_SCALE = 1.0
+
+
+def is_steam_deck():
+    if os.environ.get("SteamDeck") == "1":
+        return True
+    try:
+        return "steamdeck" in Path("/etc/os-release").read_text().lower()
+    except OSError:
+        return False
+
+
 def font(size=10, weight="normal", mono=False):
     if "ui" not in _FONTS:
         _FONTS["ui"] = _pick(("Geist", "Inter", "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Helvetica Neue",
                               "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans"), "TkDefaultFont")
         _FONTS["mono"] = _pick(("Geist Mono", "SF Mono", "Menlo", "Cascadia Mono", "Consolas", "JetBrains Mono",
                                 "DejaVu Sans Mono", "Liberation Mono"), "Courier")
-    k = 1.3 if OS == "osx" else 1.0
+    k = (1.3 if OS == "osx" else 1.0) * UI_SCALE
     return (_FONTS["mono" if mono else "ui"], int(round(size * k)), weight)
 
 
@@ -1855,7 +1979,7 @@ class Btn(tk.Canvas):
         self.fnt = font(size, weight)
         pad = 34 + (20 if icon else 0)
         self.bw = int(w or text_width(text, self.fnt) + pad)
-        self.bh = int(h)
+        self.bh = int(h * UI_SCALE)
         super().__init__(master, width=self.bw, height=self.bh, bg=bg or _bg_of(master),
                          highlightthickness=0, bd=0, cursor="hand2")
         self.hover = self.down = False
@@ -2204,6 +2328,7 @@ class Dialog(tk.Toplevel):
         self.title(title)
         self.configure(bg=C["panel"], cursor=getattr(app, "cursor_tk", ""))
         r = app.root
+        w, h = int(w * UI_SCALE), int(h * UI_SCALE)
         x = r.winfo_rootx() + max(0, (r.winfo_width() - w) // 2)
         y = r.winfo_rooty() + max(0, (r.winfo_height() - h) // 3)
         self.geometry(f"{w}x{h}+{x}+{y}")
@@ -2443,6 +2568,8 @@ class EditInstanceDialog(Dialog):
         self.builders += [("datapack", "Datapacks", lambda p: ContentTab(p, self, "datapack")),
                           ("worlds", "Worlds", lambda p: WorldsTab(p, self)),
                           ("servers", "Servers", lambda p: ServersTab(p, self)),
+                          ("snapshots", "Snapshots", lambda p: SnapshotsTab(p, self)),
+                          ("launch", "Launch options", lambda p: LaunchOptionsTab(p, self)),
                           ("screenshots", "Screenshots", lambda p: ScreenshotsTab(p, self))]
         self.frames = [None] * len(self.builders)
         self.tabs = Tabs(self, [b[1] for b in self.builders], self.switch)
@@ -2773,7 +2900,7 @@ def paint_horizon(cv, w, off):
 class TopBar(tk.Canvas):
     """Sky strip with the pill navigation and the account chip."""
     ITEMS = (("instances", "Home"), ("library", "Library"), ("modpacks", "Discover"), ("skins", "Skins"),
-             ("cursor", "Cursor"), ("console", "Console"), ("settings", "Settings"))
+             ("hosting", "Servers"), ("cursor", "Cursor"), ("console", "Console"), ("settings", "Settings"))
 
     def __init__(self, master, app):
         super().__init__(master, height=NAVH, bg=sky_at(32), highlightthickness=0, bd=0)
@@ -3031,6 +3158,27 @@ class HomePage(tk.Frame):
         for i, (k, v) in enumerate(data):
             tiles.grid_columnconfigure(i, weight=1, uniform="t")
             self._tile(tiles, k, v).grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 8, 0))
+        if (inst.get("modpack") or {}).get("project"):
+            holder = tk.Frame(self.body, bg=C["bg"])
+            holder.pack(fill="x", padx=32, pady=(14, 0))
+
+            def pack_done(info, holder=holder, iid=inst["id"]):
+                if not holder.winfo_exists() or not info.get("available"):
+                    return
+                pb = tk.Frame(holder, bg=C["accent"], padx=1, pady=1)
+                pb.pack(fill="x")
+                pin = tk.Frame(pb, bg=C["card"], padx=20, pady=14)
+                pin.pack(fill="x")
+                top = tk.Frame(pin, bg=C["card"])
+                top.pack(fill="x")
+                lbl(top, f"Pack update available: {info.get('current') or 'older'} \u2192 {info['latest']}", 11, "bold",
+                    bg=C["card"]).pack(side="left")
+                Btn(top, "Update pack", lambda: app.update_pack(iid, info), "primary", h=34, bg=C["card"]).pack(side="right")
+                if info.get("notes"):
+                    hint(pin, info["notes"][:300] + ("\u2026" if len(info["notes"]) > 300 else ""), 700).pack(anchor="w", pady=(6, 0))
+                if info.get("mc_changed"):
+                    lbl(pin, f"This update changes Minecraft to {info.get('mc')}.", 9, color=C["danger"], bg=C["card"]).pack(anchor="w", pady=(4, 0))
+            app.bg(lambda inst=inst: check_pack_update(inst), pack_done, lambda _e: None)
         box = tk.Frame(self.body, bg=C["line"], padx=1, pady=1)
         box.pack(fill="x", padx=32, pady=(14, 0))
         inner = tk.Frame(box, bg=C["card"], padx=20, pady=16)
@@ -4919,6 +5067,9 @@ class ContentTab(tk.Frame):
         if kind == "mods":
             Btn(foot, "Add performance mods", self.perf, "secondary", h=42).pack(side="right", padx=(0, 8))
             Btn(foot, "Check for updates", self.check_updates, "secondary", h=42).pack(side="right", padx=(0, 8))
+            Btn(foot, "Profiles", self.profiles_menu, "secondary", h=42).pack(side="right", padx=(0, 8))
+        if kind == "resourcepack":
+            Btn(foot, "Order and enable", lambda: PackOrderDialog(self.app, self._fresh()), "secondary", h=42).pack(side="right", padx=(0, 8))
         self.reload()
 
     # ---- locations
@@ -4979,6 +5130,52 @@ class ContentTab(tk.Frame):
             save_instance(self.inst)
             self.reload()
 
+    def _fresh(self):
+        return load_json(INSTANCES / self.inst["id"] / "instance.json", None) or self.inst
+
+    def profiles_menu(self):
+        inst = self._fresh()
+        m = tk.Menu(self, tearoff=0, bg=C["card2"], fg=C["text"], activebackground=C["accent2"],
+                    activeforeground=C["ink"], bd=0, relief="flat", font=font(10))
+        profs = profile_list(inst)
+        if not profs:
+            m.add_command(label="No profiles yet", state="disabled")
+        for pr in profs:
+            m.add_command(label=f"{pr['name']}  ({pr['on']} on, {pr['off']} off)",
+                          command=lambda n=pr["name"]: self.apply_profile(n))
+        m.add_separator()
+        m.add_command(label="Save current mods as profile…", command=self.save_profile)
+        if profs:
+            dm = tk.Menu(m, tearoff=0, bg=C["card2"], fg=C["text"], activebackground=C["accent2"],
+                         activeforeground=C["ink"], bd=0, font=font(10))
+            for pr in profs:
+                dm.add_command(label=pr["name"], command=lambda n=pr["name"]: self.delete_profile(n))
+            m.add_cascade(label="Delete profile", menu=dm)
+        m.tk_popup(self.winfo_pointerx(), self.winfo_pointery())
+
+    def apply_profile(self, name):
+        try:
+            n = profile_apply(self._fresh(), name)
+        except Exception as e:  # noqa: BLE001
+            self.msg.config(text=str(e))
+            return
+        self.reload()
+        self.msg.config(text=f"Applied “{name}” ({n} change(s)). Restart the game if it is running.")
+
+    def save_profile(self):
+        name = simpledialog.askstring("Save profile", "Name for this set of mods:", parent=self.dlg)
+        if not name or not name.strip():
+            return
+        try:
+            profile_save(self._fresh(), name)
+            self.msg.config(text=f"Saved profile “{name.strip()}”.")
+        except Exception as e:  # noqa: BLE001
+            self.msg.config(text=str(e))
+
+    def delete_profile(self, name):
+        profile_delete(self._fresh(), name)
+        self.msg.config(text=f"Deleted profile “{name}”.")
+
     def check_updates(self):
         self.msg.config(text="Checking for mod updates…")
 
@@ -4992,7 +5189,11 @@ class ContentTab(tk.Frame):
                 return
             names = ", ".join(u["title"] for u in updates[:6]) + ("…" if len(updates) > 6 else "")
             self.msg.config(text=f"{len(updates)} update(s): {names}")
-            if messagebox.askyesno("Mod updates", f"Update {len(updates)} mod(s)?\n\n{names}", parent=self):
+            notes = "\n\n".join(
+                f"{u['title']} {u.get('version', '')}\n  " + " ".join((u.get("changelog") or "No notes.").split())[:170]
+                for u in updates[:5])
+            more = f"\n\n\u2026and {len(updates) - 5} more" if len(updates) > 5 else ""
+            if messagebox.askyesno("Mod updates", f"Update {len(updates)} mod(s)?\n\n{notes}{more}", parent=self):
                 self.msg.config(text="Updating mods…")
 
                 def fin(_r):
@@ -5129,17 +5330,59 @@ class WorldsTab(tk.Frame):
         wbar = tk.Frame(self, bg=C["panel"])
         wbar.grid(row=2, column=0, sticky="w", pady=(10, 0))
         Btn(wbar, "Back up", self.backup, "primary", h=36).pack(side="left")
-        Btn(wbar, "Delete", self.delete_world, "danger", h=36).pack(side="left", padx=8)
-        Btn(wbar, "Folder", lambda: open_path(game_dir_of(self.inst) / "saves"), "ghost", h=36).pack(side="left")
+        Btn(wbar, "Rename", self.rename_world, "secondary", h=36).pack(side="left", padx=8)
+        Btn(wbar, "Delete", self.delete_world, "danger", h=36).pack(side="left")
+        Btn(wbar, "Folder", lambda: open_path(game_dir_of(self.inst) / "saves"), "ghost", h=36).pack(side="left", padx=8)
         bbar = tk.Frame(self, bg=C["panel"])
         bbar.grid(row=2, column=1, sticky="w", padx=(12, 0), pady=(10, 0))
         Btn(bbar, "Restore", self.restore, "secondary", h=36).pack(side="left")
-        Btn(bbar, "Delete", self.delete_backup, "danger", h=36).pack(side="left", padx=8)
+        Btn(bbar, "As copy", self.restore_copy, "secondary", h=36).pack(side="left", padx=8)
+        Btn(bbar, "Delete", self.delete_backup, "danger", h=36).pack(side="left")
         Btn(bbar, "Folder", lambda: open_path(INSTANCES / self.inst["id"] / "backups"), "ghost", h=36).pack(side="left")
         self.msg = lbl(self, "Backups are zip files kept with the instance. Restoring never overwrites a world; "
                              "the old copy is renamed.", 9, color=C["muted"])
         self.msg.grid(row=3, column=0, columnspan=2, sticky="w", pady=(14, 0))
+        self.wt.bind("<<TreeviewSelect>>", lambda _e: self.show_info())
         self.reload()
+
+    def show_info(self):
+        sel = self.wt.selection()
+        if len(sel) != 1:
+            return
+        try:
+            i = world_info(self.inst, sel[0])
+        except Exception:  # noqa: BLE001
+            return
+        bits = [("Hardcore" if i["hardcore"] else i["gamemode"]), (i["difficulty"] if not i["hardcore"] else ""),
+                i["version"], (f"Seed {i['seed']}" if i["seed"] is not None else "")]
+        self.msg.config(text="  \u00b7  ".join(b for b in bits if b) or "No details available for this world.")
+        self._seed = i["seed"]
+        self.wt.bind("<Control-c>", lambda _e: (self.clipboard_clear(), self.clipboard_append(str(self._seed))) if self._seed is not None else None)
+
+    def rename_world(self):
+        sel = self.wt.selection()
+        if len(sel) != 1:
+            self.msg.config(text="Select one world to rename.")
+            return
+        new = simpledialog.askstring("Rename world", "New name (close Minecraft first):", initialvalue=sel[0], parent=self.dlg)
+        if not new or new.strip() == sel[0]:
+            return
+        try:
+            world_rename(self.inst, sel[0], new)
+            self.reload()
+            self.msg.config(text=f"Renamed to “{new.strip()}”.")
+        except Exception as e:  # noqa: BLE001
+            self.msg.config(text=str(e))
+
+    def restore_copy(self):
+        sel = self.bt.selection()
+        if not sel:
+            self.msg.config(text="Select a backup first.")
+            return
+        p = INSTANCES / self.inst["id"] / "backups" / sel[0]
+        self.app.bg(lambda: restore_backup_copy(self.inst, p),
+                    lambda r: self.winfo_exists() and (self.reload(), self.msg.config(text=f"Restored as {', '.join(r)}")),
+                    lambda e: self.winfo_exists() and self.msg.config(text=f"Restore failed: {e}"))
 
     @staticmethod
     def when(p):
@@ -5316,6 +5559,225 @@ class LaunchCheckDialog(Dialog):
         cb()
 
 
+def human_size(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+class SnapshotsTab(tk.Frame):
+    """Save and roll back an instance's mods, config, packs and options (never worlds)."""
+
+    def __init__(self, parent, dlg):
+        super().__init__(parent, bg=C["panel"])
+        self.dlg, self.app, self.inst = dlg, dlg.app, dlg.inst
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        field_label(self, "Snapshots").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        box, self.tree = tree_box(self, ("label", "when", "size"), ("NAME", "WHEN", "SIZE"), (270, 150, 90), "label")
+        box.grid(row=1, column=0, sticky="nsew")
+        bar = tk.Frame(self, bg=C["panel"])
+        bar.grid(row=2, column=0, sticky="w", pady=(10, 0))
+        Btn(bar, "Take snapshot", self.take, "primary", h=36).pack(side="left")
+        Btn(bar, "Roll back", self.restore, "secondary", h=36).pack(side="left", padx=8)
+        Btn(bar, "Delete", self.delete, "danger", h=36).pack(side="left")
+        self.msg = lbl(self, "Saves mods, settings, resource packs, shaders and options so you can roll back after "
+                             "experimenting. Worlds are not included (use backups). Spectra also takes one before mod updates.",
+                       9, color=C["muted"])
+        self.msg.grid(row=3, column=0, sticky="w", pady=(14, 0))
+        self.reload()
+
+    def fresh(self):
+        return load_json(INSTANCES / self.inst["id"] / "instance.json", None) or self.inst
+
+    def reload(self):
+        self.tree.delete(*self.tree.get_children())
+        for sn in snapshot_list(self.fresh()):
+            when = time.strftime("%b %d, %H:%M", time.localtime(sn["created"]))
+            self.tree.insert("", "end", iid=sn["name"],
+                             values=(sn["label"] + ("  (automatic)" if sn["auto"] else ""), when, human_size(sn["size"])))
+
+    def take(self):
+        name = simpledialog.askstring("Take snapshot", "Name (optional), like “before shaders”:", parent=self.dlg)
+        if name is None:
+            return
+        self.msg.config(text="Saving snapshot…")
+        self.app.bg(lambda: snapshot_create(self.fresh(), name),
+                    lambda _r: self.winfo_exists() and (self.reload(), self.msg.config(text="Snapshot saved.")),
+                    lambda e: self.winfo_exists() and self.msg.config(text=f"Couldn't save it: {e}"))
+
+    def restore(self):
+        sel = self.tree.selection()
+        if not sel:
+            self.msg.config(text="Select a snapshot first.")
+            return
+        if not messagebox.askyesno("Roll back", "Replace this instance's current mods, settings, packs and options with "
+                                   "this snapshot?\n\nSpectra saves an automatic snapshot first, so this can be undone. "
+                                   "Worlds aren't touched.", parent=self.dlg):
+            return
+        self.msg.config(text="Restoring…")
+
+        def done(_r):
+            self.app.refresh_instances()
+            if self.winfo_exists():
+                self.reload()
+                self.msg.config(text="Rolled back.")
+        self.app.bg(lambda: snapshot_restore(self.fresh(), sel[0], self.app.log), done,
+                    lambda e: self.winfo_exists() and self.msg.config(text=f"Couldn't restore: {e}"))
+
+    def delete(self):
+        sel = self.tree.selection()
+        if sel:
+            snapshot_delete(self.fresh(), sel[0])
+            self.reload()
+
+
+class LaunchOptionsTab(tk.Frame):
+    def __init__(self, parent, dlg):
+        super().__init__(parent, bg=C["panel"])
+        self.dlg, self.app, self.inst = dlg, dlg.app, dlg.inst
+        self.grid_columnconfigure(0, weight=1)
+        i = self.inst
+        self.v_pre = tk.StringVar(value=i.get("pre_cmd", ""))
+        self.v_post = tk.StringVar(value=i.get("post_cmd", ""))
+        self.v_hide = tk.BooleanVar(value=bool(i.get("hide_launcher")))
+        field_label(self, "Command before the game starts").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        entry(self, self.v_pre).grid(row=1, column=0, sticky="ew")
+        hint(self, "A failure stops the launch. Runs in the instance folder.", 520).grid(row=2, column=0, sticky="w", pady=(4, 0))
+        field_label(self, "Command after the game closes").grid(row=3, column=0, sticky="w", pady=(16, 6))
+        entry(self, self.v_post).grid(row=4, column=0, sticky="ew")
+        field_label(self, "Environment variables (one NAME=value per line)").grid(row=5, column=0, sticky="w", pady=(16, 6))
+        self.env = tk.Text(self, height=4, bg=C["sunk"], fg=C["text"], insertbackground=C["text"], relief="flat",
+                           highlightthickness=1, highlightbackground=C["line"], font=font(10, mono=True))
+        self.env.grid(row=6, column=0, sticky="ew")
+        self.env.insert("1.0", i.get("env", ""))
+        switch_row(self, "Hide Spectra while the game is running", self.v_hide).grid(row=7, column=0, sticky="ew", pady=(16, 0))
+        hint(self, "These commands run as you, with your permissions. Only add ones you trust.", 520).grid(
+            row=8, column=0, sticky="w", pady=(10, 0))
+        foot = tk.Frame(self, bg=C["panel"])
+        foot.grid(row=9, column=0, sticky="w", pady=(14, 0))
+        Btn(foot, "Save", self.save, "primary", h=38).pack(side="left")
+        self.msg = lbl(foot, "", 9, color=C["muted"])
+        self.msg.pack(side="left", padx=12)
+
+    def save(self):
+        self.inst.update(pre_cmd=self.v_pre.get().strip()[:500], post_cmd=self.v_post.get().strip()[:500],
+                         env=self.env.get("1.0", "end").strip()[:2000], hide_launcher=bool(self.v_hide.get()))
+        save_instance(self.inst)
+        self.app.refresh_instances(select=self.inst["id"])
+        self.msg.config(text="Saved.")
+
+
+class PackOrderDialog(Dialog):
+    def __init__(self, app, inst):
+        super().__init__(app, "Resource pack order", 520, 480)
+        self.inst = inst
+        lbl(self, "Resource pack order", 14, "bold").pack(anchor="w", padx=22, pady=(20, 2))
+        hint(self, "Packs higher in the list are applied on top. Select one and use Up/Down; double-click turns it on or off. "
+                   "Change this while Minecraft is closed.", 470).pack(anchor="w", padx=22)
+        self.items = pack_order(inst)
+        self.lb = tk.Listbox(self, bg=C["sunk"], fg=C["text"], selectbackground=C["accent"], selectforeground=C["ink"],
+                             relief="flat", highlightthickness=1, highlightbackground=C["line"], font=font(10), activestyle="none")
+        self.lb.pack(fill="both", expand=True, padx=22, pady=12)
+        self.lb.bind("<Double-Button-1>", lambda _e: self.toggle())
+        bar = tk.Frame(self, bg=C["panel"])
+        bar.pack(fill="x", padx=22, pady=(0, 18))
+        Btn(bar, "Up", lambda: self.move(-1), "secondary", h=34).pack(side="left")
+        Btn(bar, "Down", lambda: self.move(1), "secondary", h=34).pack(side="left", padx=8)
+        Btn(bar, "On / off", self.toggle, "secondary", h=34).pack(side="left")
+        Btn(bar, "Save", self.save, "primary", h=34).pack(side="right")
+        Btn(bar, "Cancel", self.destroy, "secondary", h=34).pack(side="right", padx=(0, 8))
+        self.draw()
+
+    def draw(self, keep=None):
+        self.lb.delete(0, "end")
+        for it in self.items:
+            self.lb.insert("end", ("[x]  " if it["enabled"] else "[   ]  ") + it["name"])
+        if keep is not None and 0 <= keep < len(self.items):
+            self.lb.selection_set(keep)
+
+    def cur(self):
+        sel = self.lb.curselection()
+        return sel[0] if sel else None
+
+    def move(self, d):
+        i = self.cur()
+        if i is None or not 0 <= i + d < len(self.items):
+            return
+        self.items[i], self.items[i + d] = self.items[i + d], self.items[i]
+        self.draw(i + d)
+
+    def toggle(self):
+        i = self.cur()
+        if i is not None:
+            self.items[i]["enabled"] = not self.items[i]["enabled"]
+            self.draw(i)
+
+    def save(self):
+        try:
+            pack_set_order(self.inst, [it["id"] for it in self.items if it["enabled"]])
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Resource packs", str(e), parent=self)
+            return
+        self.destroy()
+
+
+class SearchDialog(Dialog):
+    """Find an instance, mod, world or server across everything."""
+
+    def __init__(self, app):
+        super().__init__(app, "Search", 600, 480)
+        self.v = tk.StringVar()
+        self.hits = []
+        e = entry(self, self.v)
+        e.pack(fill="x", padx=22, pady=(22, 8))
+        self.msg = lbl(self, "Type at least two letters. This looks through every instance you have.", 9, color=C["muted"])
+        self.msg.pack(anchor="w", padx=22)
+        self.lb = tk.Listbox(self, bg=C["sunk"], fg=C["text"], selectbackground=C["accent"], selectforeground=C["ink"],
+                             relief="flat", highlightthickness=1, highlightbackground=C["line"], font=font(10), activestyle="none")
+        self.lb.pack(fill="both", expand=True, padx=22, pady=12)
+        self.lb.bind("<Double-Button-1>", lambda _e: self.go())
+        self.lb.bind("<Return>", lambda _e: self.go())
+        e.bind("<Return>", lambda _e: self.go(first=True))
+        e.bind("<Down>", lambda _e: (self.lb.focus_set(), self.lb.selection_set(0)))
+        self._job = None
+        self.v.trace_add("write", lambda *_: self.later())
+        self.after(120, lambda: e.focus_set())
+
+    def later(self):
+        if self._job:
+            self.after_cancel(self._job)
+        self._job = self.after(200, self.run)
+
+    def run(self):
+        self.hits = search_all(self.v.get())
+        self.lb.delete(0, "end")
+        for h in self.hits:
+            extra = f"  ·  {h['detail']}" if h["detail"] else ""
+            self.lb.insert("end", f"{h['label']}    ({h['kind']} in {h['instance_name']}){extra}")
+        if len(self.v.get().strip()) >= 2:
+            self.msg.config(text="Nothing found." if not self.hits else f"{len(self.hits)} result(s). Enter or double-click to open.")
+
+    def go(self, first=False):
+        sel = self.lb.curselection()
+        i = 0 if first and self.hits else (sel[0] if sel else None)
+        if i is None or i >= len(self.hits):
+            return
+        h = self.hits[i]
+        self.destroy()
+        self.app.select(h["instance_id"])
+        tab = {"mod": "mods", "resource pack": "resourcepack", "shader": "shader", "world": "worlds",
+               "server": "servers"}.get(h["kind"])
+        inst = load_json(INSTANCES / h["instance_id"] / "instance.json", None)
+        if tab and inst:
+            try:
+                EditInstanceDialog(self.app, inst, tab)
+            except Exception:  # noqa: BLE001  (e.g. a tab this instance type doesn't have)
+                pass
+
+
 class ScreenshotsTab(tk.Frame):
     TW, TH, GAP = 210, 140, 14
 
@@ -5358,6 +5820,21 @@ class ScreenshotsTab(tk.Frame):
                 self.imgs.append(None)
         self.layout()
 
+    def menu(self, e, p):
+        m = tk.Menu(self, tearoff=0, bg=C["card2"], fg=C["text"], activebackground=C["accent2"],
+                    activeforeground=C["ink"], bd=0, relief="flat", font=font(10))
+        m.add_command(label="Open", command=lambda: open_path(p))
+        m.add_command(label="Show folder", command=lambda: open_path(p.parent))
+        m.add_command(label="Copy file path", command=lambda: (self.clipboard_clear(), self.clipboard_append(str(p))))
+        m.add_separator()
+
+        def delete():
+            if messagebox.askyesno("Delete screenshot", f"Permanently delete {p.name}?", parent=self.dlg):
+                p.unlink(missing_ok=True)
+                self.load()
+        m.add_command(label="Delete…", command=delete)
+        m.tk_popup(e.x_root, e.y_root)
+
     def layout(self):
         cv = self.cv
         cv.delete("all")
@@ -5376,6 +5853,8 @@ class ScreenshotsTab(tk.Frame):
                            text=fit_text(p.name, font(8), self.TW))
             cv.create_rectangle(x, y, x + self.TW, y + self.TH, fill="", outline="", tags=(f"s{n}",))
             cv.tag_bind(f"s{n}", "<Button-1>", lambda _e, p=p: open_path(p))
+            for seq in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
+                cv.tag_bind(f"s{n}", seq, lambda e, p=p: self.menu(e, p))
         rows = -(-len(self.files) // cols)
         cv.configure(scrollregion=(0, 0, w, rows * (self.TH + 34 + self.GAP)))
 
@@ -5819,6 +6298,7 @@ class ModpacksPage(tk.Frame):
         Btn(right, "Import file…", self.import_file, "secondary", h=42).pack(side="right")
         Btn(right, "From other launchers…", self.import_launchers, "secondary", h=42).pack(side="right", padx=(0, 8))
         Btn(right, "Mod list code…", app.import_modlist, "secondary", h=42).pack(side="right", padx=(0, 8))
+        Btn(right, "Search", app.open_search, "secondary", h=42).pack(side="right", padx=(0, 8))
         bar = tk.Frame(self, bg=C["bg"])
         bar.pack(fill="x", padx=32, pady=(0, 8))
         self.q = tk.StringVar()
@@ -6166,6 +6646,353 @@ class ScrollFrame(tk.Frame):
             self.sb.pack(side="right", fill="y")
 
 
+class NewServerDialog(Dialog):
+    def __init__(self, app, on_done):
+        super().__init__(app, "New server", 520, 560)
+        self.on_done = on_done
+        self.v_name, self.v_kind = tk.StringVar(), tk.StringVar(value="Vanilla")
+        self.v_ver, self.v_ram, self.v_port = tk.StringVar(), tk.StringVar(value="2"), tk.StringVar(value="25565")
+        self.v_eula = tk.BooleanVar(value=False)
+        lbl(self, "Create a server", 15, "bold").pack(anchor="w", padx=24, pady=(22, 2))
+        hint(self, "Spectra downloads the official server software and runs it on this computer.", 470).pack(anchor="w", padx=24)
+        body = tk.Frame(self, bg=C["panel"])
+        body.pack(fill="x", padx=24, pady=(14, 0))
+        field_label(body, "Name").pack(anchor="w", pady=(0, 6))
+        entry(body, self.v_name).pack(fill="x")
+        row = tk.Frame(body, bg=C["panel"])
+        row.pack(fill="x", pady=(14, 0))
+        a = tk.Frame(row, bg=C["panel"])
+        a.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        field_label(a, "Type").pack(anchor="w", pady=(0, 6))
+        self.kind = ttk.Combobox(a, textvariable=self.v_kind, state="readonly", font=font(10),
+                                 values=[v for v in HOST_KINDS.values()])
+        self.kind.pack(fill="x")
+        self.kind.bind("<<ComboboxSelected>>", lambda _e: self.load_versions())
+        b = tk.Frame(row, bg=C["panel"])
+        b.pack(side="left", fill="x", expand=True)
+        field_label(b, "Minecraft version").pack(anchor="w", pady=(0, 6))
+        self.ver = ttk.Combobox(b, textvariable=self.v_ver, state="readonly", font=font(10))
+        self.ver.pack(fill="x")
+        row = tk.Frame(body, bg=C["panel"])
+        row.pack(fill="x", pady=(14, 0))
+        a = tk.Frame(row, bg=C["panel"])
+        a.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        field_label(a, "Memory (GB)").pack(anchor="w", pady=(0, 6))
+        entry(a, self.v_ram, 6).pack(fill="x")
+        b = tk.Frame(row, bg=C["panel"])
+        b.pack(side="left", fill="x", expand=True)
+        field_label(b, "Port").pack(anchor="w", pady=(0, 6))
+        entry(b, self.v_port, 6).pack(fill="x")
+        hint(body, "Vanilla is Mojang's own server. Fabric lets you add Fabric mods. Paper is faster and supports plugins.",
+             470).pack(anchor="w", pady=(12, 0))
+        eula = tk.Frame(body, bg=C["panel"])
+        eula.pack(fill="x", pady=(14, 0))
+        switch_row(eula, "I accept the Minecraft EULA", self.v_eula).pack(fill="x")
+        link = lbl(body, "Read the EULA (aka.ms/MinecraftEULA)", 9, color=C["accent"], cursor="hand2")
+        link.pack(anchor="w", pady=(4, 0))
+        link.bind("<Button-1>", lambda _e: webbrowser.open("https://aka.ms/MinecraftEULA"))
+        self.msg = lbl(self, "", 9, color=C["muted"], wraplength=470, justify="left")
+        self.msg.pack(anchor="w", padx=24, pady=(12, 0))
+        bar = tk.Frame(self, bg=C["panel"])
+        bar.pack(side="bottom", fill="x", padx=24, pady=18)
+        self.go = Btn(bar, "Create server", self.create, "primary", h=40)
+        self.go.pack(side="right")
+        Btn(bar, "Cancel", self.destroy, "secondary", h=40).pack(side="right", padx=(0, 8))
+        self.load_versions()
+
+    def kind_key(self):
+        return next((k for k, v in HOST_KINDS.items() if v == self.v_kind.get()), "vanilla")
+
+    def load_versions(self):
+        self.ver.configure(values=[])
+        self.v_ver.set("")
+        self.msg.config(text="Loading versions…")
+        kind = self.kind_key()
+        self.app.bg(lambda: host_versions(kind), self.got_versions,
+                    lambda e: self.winfo_exists() and self.msg.config(text=f"Couldn't load versions: {e}"))
+
+    def got_versions(self, vs):
+        if not self.winfo_exists():
+            return
+        self.ver.configure(values=vs)
+        if vs:
+            self.v_ver.set(vs[0])
+        self.msg.config(text="")
+
+    def create(self):
+        try:
+            ram, port = int(self.v_ram.get()), int(self.v_port.get())
+        except ValueError:
+            self.msg.config(text="Memory and port must be numbers.")
+            return
+        if not self.v_ver.get():
+            self.msg.config(text="Pick a version first.")
+            return
+        if not self.v_eula.get():
+            self.msg.config(text="You need to accept the Minecraft EULA to run a server.")
+            return
+        args = (self.v_name.get(), self.kind_key(), self.v_ver.get(), ram, port, True)
+        self.msg.config(text="Downloading the server…")
+        self.go.state_disabled = True
+        self.app.bg(lambda: host_create(*args, log=self.app.log),
+                    lambda s: (self.on_done(s["id"]), self.destroy()),
+                    lambda e: self.winfo_exists() and self.msg.config(text=str(e)))
+
+
+class HostSettingsDialog(Dialog):
+    FIELDS = (("motd", "Message of the day", "text"), ("max-players", "Max players", "text"),
+              ("difficulty", "Difficulty", ("peaceful", "easy", "normal", "hard")),
+              ("gamemode", "Default game mode", ("survival", "creative", "adventure", "spectator")),
+              ("view-distance", "View distance", "text"), ("level-seed", "World seed (new worlds only)", "text"))
+    SWITCHES = (("online-mode", "Require real Minecraft accounts", True), ("pvp", "Players can fight each other", True),
+                ("white-list", "Only whitelisted players can join", False), ("allow-flight", "Allow flying (needed by some mods)", False),
+                ("enable-command-block", "Command blocks", False))
+
+    def __init__(self, app, srv, on_saved):
+        super().__init__(app, "Server settings", 520, 700)
+        self.srv, self.on_saved = srv, on_saved
+        pr = srv.get("props", {})
+        self.vars = {}
+        lbl(self, srv["name"], 15, "bold").pack(anchor="w", padx=24, pady=(20, 8))
+        sf = ScrollFrame(self)
+        sf.pack(fill="both", expand=True, padx=(24, 12))
+        body = tk.Frame(sf.body, bg=C["panel"])
+        body.pack(fill="x", padx=(0, 12))
+        self.v_name, self.v_ram = tk.StringVar(value=srv["name"]), tk.StringVar(value=str(srv["ram_gb"]))
+        self.vars["server-port"] = tk.StringVar(value=pr.get("server-port", str(srv["port"])))
+        for text, var in (("Name", self.v_name), ("Memory (GB)", self.v_ram), ("Port", self.vars["server-port"])):
+            field_label(body, text).pack(anchor="w", pady=(10, 6))
+            entry(body, var).pack(fill="x")
+        for key, text, kind in self.FIELDS:
+            v = tk.StringVar(value=pr.get(key, ""))
+            self.vars[key] = v
+            field_label(body, text).pack(anchor="w", pady=(10, 6))
+            if kind == "text":
+                entry(body, v).pack(fill="x")
+            else:
+                if not v.get():
+                    v.set("easy" if key == "difficulty" else "survival")
+                ttk.Combobox(body, textvariable=v, values=kind, state="readonly", font=font(10)).pack(fill="x")
+        for key, text, default in self.SWITCHES:
+            v = tk.BooleanVar(value=(pr.get(key, "true" if default else "false") == "true"))
+            self.vars[key] = v
+            switch_row(body, text, v).pack(fill="x", pady=(10, 0))
+        self.msg = lbl(self, "", 9, color=C["muted"], wraplength=470, justify="left")
+        self.msg.pack(anchor="w", padx=24, pady=(8, 0))
+        bar = tk.Frame(self, bg=C["panel"])
+        bar.pack(fill="x", padx=24, pady=16)
+        Btn(bar, "Save", self.save, "primary", h=40).pack(side="right")
+        Btn(bar, "Cancel", self.destroy, "secondary", h=40).pack(side="right", padx=(0, 8))
+
+    def save(self):
+        props = {}
+        for k, v in self.vars.items():
+            val = v.get()
+            if isinstance(val, bool):
+                val = "true" if val else "false"
+            if str(val).strip() != "" or k in ("motd", "level-seed"):
+                props[k] = str(val).strip()
+        try:
+            host_update(self.srv["id"], self.v_name.get(), int(self.v_ram.get()))
+            host_set_props(self.srv["id"], props)
+        except (IOError, ValueError) as e:
+            self.msg.config(text=str(e) if isinstance(e, IOError) else "Memory must be a number.")
+            return
+        self.on_saved()
+        self.destroy()
+
+
+class HostPage(tk.Frame):
+    """Run your own Minecraft servers: download the server software, start and stop it, watch the console."""
+
+    def __init__(self, master, app):
+        super().__init__(master, bg=C["bg"])
+        self.app, self.servers, self.sel, self.offset, self.busy, self.active = app, [], None, 0, False, False
+        _, right, _ = app.header(self, "Servers", "Host your own Minecraft server. Spectra downloads the official server for you.")
+        Btn(right, "New server", self.new_server, "primary", h=42, icon="plus").pack(side="right")
+        main = tk.Frame(self, bg=C["bg"])
+        main.pack(fill="both", expand=True, padx=32, pady=(4, 24))
+        main.grid_columnconfigure(1, weight=1)
+        main.grid_rowconfigure(0, weight=1)
+        left = tk.Frame(main, bg=C["line"], padx=1, pady=1)
+        left.grid(row=0, column=0, sticky="ns", padx=(0, 16))
+        self.lb = tk.Listbox(left, width=26, bg=C["card"], fg=C["text"], selectbackground=C["sel"], selectforeground=C["text"],
+                             relief="flat", highlightthickness=0, bd=0, font=font(11), activestyle="none")
+        self.lb.pack(fill="y", expand=True, ipady=4)
+        self.lb.bind("<<ListboxSelect>>", lambda _e: self.pick())
+        rt = tk.Frame(main, bg=C["bg"])
+        rt.grid(row=0, column=1, sticky="nsew")
+        self.title = lbl(rt, "No servers yet", 16, "bold", bg=C["bg"])
+        self.title.pack(anchor="w")
+        self.status = lbl(rt, "Create one to get started.", 10, color=C["muted"], bg=C["bg"], justify="left", wraplength=640)
+        self.status.pack(anchor="w", pady=(2, 10))
+        bar = tk.Frame(rt, bg=C["bg"])
+        bar.pack(anchor="w")
+        self.b_start = Btn(bar, "Start", self.start, "primary", h=38, bg=C["bg"])
+        self.b_start.pack(side="left")
+        self.b_stop = Btn(bar, "Stop", self.stop, "secondary", h=38, bg=C["bg"])
+        self.b_stop.pack(side="left", padx=8)
+        Btn(bar, "Settings", self.settings, "secondary", h=38, bg=C["bg"]).pack(side="left")
+        Btn(bar, "Open folder", self.open_folder, "secondary", h=38, bg=C["bg"]).pack(side="left", padx=8)
+        Btn(bar, "Delete", self.delete, "danger", h=38, bg=C["bg"]).pack(side="left")
+        lbl(rt, "Commands run on the server, like “op yourname” or “say hello”. Don't type a leading slash.", 9,
+            color=C["muted"], bg=C["bg"]).pack(side="bottom", anchor="w", pady=(6, 0))
+        cmd = tk.Frame(rt, bg=C["bg"])
+        cmd.pack(side="bottom", fill="x", pady=(8, 0))
+        self.v_cmd = tk.StringVar()
+        e = entry(cmd, self.v_cmd, bg=C["card2"])
+        e.pack(side="left", fill="x", expand=True)
+        e.entry.bind("<Return>", lambda _e: self.send())
+        Btn(cmd, "Send", self.send, "secondary", h=38, bg=C["bg"]).pack(side="left", padx=(8, 0))
+        box = tk.Frame(rt, bg=C["line"], padx=1, pady=1)
+        box.pack(fill="both", expand=True, pady=(12, 0))
+        inner = tk.Frame(box, bg=C["log_bg"])
+        inner.pack(fill="both", expand=True)
+        self.out = tk.Text(inner, bg=C["log_bg"], fg=C["log_fg"], relief="flat", bd=0, highlightthickness=0, wrap="word",
+                           font=font(9, mono=True), padx=14, pady=10, state="disabled", spacing1=2)
+        sb = ttk.Scrollbar(inner, command=self.out.yview)
+        self.out.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.out.pack(side="left", fill="both", expand=True)
+
+    # ---- lifecycle
+    def shown(self):
+        self.active = True
+        self.refresh()
+        self.after(1500, self.tick)
+
+    def hidden(self):
+        self.active = False
+
+    def tick(self):
+        if not self.winfo_exists() or not self.active or self.app.page != "hosting":
+            self.active = False
+            return
+        self.refresh()
+        self.after(1500, self.tick)
+
+    def refresh(self, select=None):
+        if self.busy:
+            return
+        self.busy = True
+        if select:
+            self.sel, self.offset = select, 0
+        sel, off = self.sel, self.offset
+
+        def work():
+            lst = host_list()
+            lines, new = [], off
+            if sel and any(x["id"] == sel for x in lst):
+                lines, new = host_console(sel, off)
+            return lst, lines, new, sel
+
+        self.app.bg(work, self.refreshed, lambda _e: setattr(self, "busy", False))
+
+    def refreshed(self, res):
+        self.busy = False
+        if not self.winfo_exists():
+            return
+        lst, lines, new, sel = res
+        self.servers = lst
+        ids = [x["id"] for x in lst]
+        if self.sel not in ids:
+            self.sel, self.offset = (ids[0] if ids else None), 0
+        cur = self.lb.curselection()
+        self.lb.delete(0, "end")
+        for x in lst:
+            self.lb.insert("end", ("●  " if x["running"] else "○  ") + x["name"])
+        if self.sel in ids:
+            self.lb.selection_set(ids.index(self.sel))
+        self.show_server()
+        if sel == self.sel and lines:
+            self.offset = new
+            self.out.config(state="normal")
+            for ln in lines:
+                self.out.insert("end", ln + "\n")
+            self.out.see("end")
+            self.out.config(state="disabled")
+
+    def current(self):
+        return next((x for x in self.servers if x["id"] == self.sel), None)
+
+    def show_server(self):
+        x = self.current()
+        if not x:
+            self.title.config(text="No servers yet")
+            self.status.config(text="Create one to get started.")
+            return
+        self.title.config(text=x["name"])
+        addr = f"{x['lan_ip']}:{x['port']}" if x["lan_ip"] else f"port {x['port']}"
+        if x["running"]:
+            if x.get("starting"):
+                st = "Starting up…"
+            else:
+                st = f"Online  ·  {x['players']}/{x['max_players']} players"
+            st += f"\nPlayers on your network join with {addr}. On this computer use localhost:{x['port']}."
+        else:
+            st = f"Stopped  ·  {x['jar']}\nWhen running, players on your network join with {addr}."
+            if not x["eula"]:
+                st += "\nThe Minecraft EULA hasn't been accepted for this server."
+            elif x.get("last_exit") not in (None, 0):
+                st += f"\nThe last run ended with code {x['last_exit']}. Check the console below."
+        self.status.config(text=st)
+
+    def pick(self):
+        sel = self.lb.curselection()
+        if sel and sel[0] < len(self.servers):
+            self.sel, self.offset = self.servers[sel[0]]["id"], 0
+            self.out.config(state="normal")
+            self.out.delete("1.0", "end")
+            self.out.config(state="disabled")
+            self.show_server()
+            self.refresh()
+
+    # ---- actions
+    def new_server(self):
+        NewServerDialog(self.app, lambda sid: self.refresh(select=sid))
+
+    def run(self, fn, ok=None):
+        self.app.bg(fn, lambda _r: (ok() if ok else None, self.refresh()),
+                    lambda e: messagebox.showerror("Server", str(e), parent=self.app.root))
+
+    def start(self):
+        x = self.current()
+        if x:
+            self.status.config(text="Starting… (the first start downloads Java if it's needed)")
+            self.offset = 0
+            self.out.config(state="normal")
+            self.out.delete("1.0", "end")
+            self.out.config(state="disabled")
+            self.run(lambda: host_start(x["id"], self.app.log))
+
+    def stop(self):
+        x = self.current()
+        if x and x["running"]:
+            self.run(lambda: host_stop(x["id"]))
+
+    def send(self):
+        x, text = self.current(), self.v_cmd.get().strip().lstrip("/")
+        if x and text:
+            self.v_cmd.set("")
+            self.run(lambda: host_command(x["id"], text))
+
+    def settings(self):
+        x = self.current()
+        if x:
+            HostSettingsDialog(self.app, x, self.refresh)
+
+    def open_folder(self):
+        x = self.current()
+        if x:
+            open_path(HOSTED / x["id"])
+
+    def delete(self):
+        x = self.current()
+        if x and messagebox.askyesno("Delete server", f"Delete “{x['name']}” and its world?\n\nThis can't be undone.",
+                                     parent=self.app.root):
+            self.run(lambda: host_delete(x["id"]))
+
+
 class SettingsPage(tk.Frame):
     def __init__(self, master, app):
         super().__init__(master, bg=C["bg"])
@@ -6248,12 +7075,49 @@ class SettingsPage(tk.Frame):
         Btn(dr, "Save", self.save_did, "primary", h=38, bg=C["card"]).pack(side="right", padx=(8, 0))
         entry(dr, self.v_did, bg=C["card2"]).pack(side="left", fill="x", expand=True)
 
+        lg = Card(body, height=120)
+        lg.pack(fill="x", pady=(0, 14))
+        self.v_large = tk.BooleanVar(value=float(app.cfg.get("ui_scale") or (1.3 if is_steam_deck() else 1.0)) > 1.0)
+        switch_row(lg.body, "Large interface (Steam Deck, TVs, small text)", self.v_large,
+                   "Bigger text and buttons. Restart Spectra to apply. Up/Down choose an instance and Enter plays it."
+                   ).pack(fill="x")
+        self.v_large.trace_add("write", lambda *_: (app.cfg.__setitem__("ui_scale", 1.3 if self.v_large.get() else 1.0),
+                                                    app.save_cfg(), app.toast("Restart Spectra to apply the new size")))
+        up = Card(body, height=190)
+        up.pack(fill="x", pady=(0, 14))
+        field_label(up.body, "Updates").pack(anchor="w", pady=(2, 6))
+        lbl(up.body, f"Spectra {APP_VERSION}", 10, bg=C["card"]).pack(anchor="w")
+        self.upd_lbl = lbl(up.body, "", 9, color=C["muted"], bg=C["card"])
+        self.upd_lbl.pack(anchor="w", pady=(4, 0))
+        ur = tk.Frame(up.body, bg=C["card"])
+        ur.pack(anchor="w", pady=(10, 0))
+        Btn(ur, "Check now", self.check_now, "secondary", h=34, bg=C["card"]).pack(side="left")
+        self.v_upcheck = tk.BooleanVar(value=app.cfg.get("update_check", True))
+        Btn(ur, "Open download page", lambda: webbrowser.open(DESKTOP_RELEASES_PAGE), "secondary", h=34,
+            bg=C["card"]).pack(side="left", padx=8)
+        switch_row(up.body, "Check for updates when Spectra opens", self.v_upcheck).pack(fill="x", pady=(10, 0))
+        self.v_upcheck.trace_add("write", lambda *_: (app.cfg.__setitem__("update_check", bool(self.v_upcheck.get())), app.save_cfg()))
+        self.show_update()
+
         card2 = Card(body, height=130)
         card2.pack(fill="x")
         b2 = card2.body
         field_label(b2, "Data folder").pack(anchor="w", pady=(2, 6))
         lbl(b2, str(ROOT), 10, color=C["muted"], bg=C["card"]).pack(anchor="w")
         Btn(b2, "Open folder", lambda: open_path(ROOT), "secondary", h=34, bg=C["card"]).pack(anchor="w", pady=(10, 0))
+
+    def show_update(self, checked=False):
+        info = getattr(self.app, "update_info", {}) or {}
+        if info.get("available"):
+            self.upd_lbl.config(text=f"Version {info['version']} is available.", fg=C["accent"])
+        elif checked:
+            self.upd_lbl.config(text="You're on the newest version.", fg=C["muted"])
+        else:
+            self.upd_lbl.config(text="", fg=C["muted"])
+
+    def check_now(self):
+        self.upd_lbl.config(text="Checking…", fg=C["muted"])
+        self.app.check_for_update(quiet=False)
 
     def save_did(self):
         did = self.v_did.get().strip()
@@ -6302,7 +7166,7 @@ class App:
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         w, h = min(w, sw - 80), min(h, sh - 120)
         root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
-        root.minsize(1120, 680)
+        root.minsize(int(1120 * UI_SCALE), int(680 * UI_SCALE))
         setup_style(root)
         self.q = queue.Queue()
         # Only Microsoft accounts are supported; ignore anything else left in an old file.
@@ -6329,7 +7193,46 @@ class App:
                 pass
         self.bg(lambda: [(v["version"], v["stable"]) for v in get_json(f"{FABRIC_META}/versions/game")],
                 self.set_versions, lambda e: self.log(f"Could not load version list: {e}"))
+        for seq in ("<Control-k>", "<Command-k>"):
+            root.bind(seq, lambda _e: self.open_search())
+        root.bind("<Up>", lambda _e: self.key_nav(-1))
+        root.bind("<Down>", lambda _e: self.key_nav(1))
+        root.bind("<Return>", lambda _e: self.key_nav(0))
+        self.update_info = {"available": False}
+        if self.cfg.get("update_check", True):
+            self.check_for_update(quiet=True)
         root.after(100, self.poll)
+
+    def open_search(self):
+        if not self.root.grab_current():
+            SearchDialog(self)
+
+    def key_nav(self, d):
+        """Up/Down pick an instance, Enter plays it (handy with a Steam Deck's d-pad). Ignored while typing or in a dialog."""
+        if self.busy or self.root.grab_current():
+            return
+        f = self.root.focus_get()
+        if isinstance(f, (tk.Entry, tk.Text, tk.Listbox, ttk.Entry, ttk.Combobox, ttk.Treeview)):
+            return
+        ids = [i["id"] for i in self.instances]
+        if not ids:
+            return
+        if d == 0:
+            if self.sel_id:
+                self.launch(self.sel_id)
+            return
+        cur = ids.index(self.sel_id) if self.sel_id in ids else -1
+        self.select(ids[max(0, min(len(ids) - 1, cur + d))])
+
+    def check_for_update(self, quiet=False):
+        def done(r):
+            self.update_info = r
+            page = self.pages.get("settings")
+            if page is not None and hasattr(page, "show_update"):
+                page.show_update(checked=True)
+            if r.get("available") and quiet:
+                self.toast(f"Spectra {r['version']} is out. See Settings > Updates.")
+        self.bg(check_desktop_update, done, lambda _e: None)
 
     # ---- layout
     def header(self, parent, title, sub):
@@ -6432,6 +7335,7 @@ class App:
         self.pages["modpacks"] = ModpacksPage(holder, self)
         self.pages["detail"] = PackDetailPage(holder, self)
         self.pages["skins"] = SkinsPage(holder, self)
+        self.pages["hosting"] = HostPage(holder, self)
         self.pages["cursor"] = CursorPage(holder, self)
         self.pages["console"] = self.build_console(holder)
         self.pages["settings"] = SettingsPage(holder, self)
@@ -6494,8 +7398,12 @@ class App:
 
     # ---- navigation
     def show_page(self, name):
+        if getattr(self, "page", None) == "hosting" and name != "hosting":
+            self.pages["hosting"].hidden()
         self.page = name
         self.pages[name].tkraise()
+        if name == "hosting":
+            self.pages["hosting"].shown()
         self.topbar.set_active("modpacks" if name == "detail" else name)
         if name == "console":
             self.logbox.see("end")
@@ -6779,10 +7687,10 @@ class App:
         """Refresh an expiring Microsoft token (runs on a worker thread)."""
         if acct.get("type") != "msa" or time.time() < acct.get("expires_at", 0) - 300:
             return acct
-        auth = MSAuth()
-        new = auth.minecraft_account(auth.refresh(acct["refresh_token"]))
-        self.accounts = [new if acct_key(a) == acct_key(acct) else a for a in self.accounts]
-        self.save_accounts()
+        new, renewed = refresh_account_or_keep(acct, self.log)
+        if renewed:
+            self.accounts = [new if acct_key(a) == acct_key(acct) else a for a in self.accounts]
+            self.save_accounts()
         return new
 
     # ---- instances
@@ -6878,6 +7786,19 @@ class App:
             lbl(box, "WHAT SPECTRA FOUND", 8, "bold", C["dim"]).pack(anchor="w")
             for msg in found["issues"]:
                 hint(box, "\u2022 " + msg["message"], 480).pack(anchor="w", pady=(4, 0))
+                for fx in msg.get("fixes", []):
+                    def retry(fx=fx, d=d):
+                        try:
+                            ram = int(fx["args"][-1])
+                        except (ValueError, IndexError, KeyError):
+                            return
+                        cur = load_json(INSTANCES / inst["id"] / "instance.json", None) or inst
+                        cur["ram_gb"] = ram
+                        save_instance(cur)
+                        d.destroy()
+                        self.refresh_instances()
+                        self.launch(inst["id"])
+                    Btn(box, fx["label"], retry, "primary", h=32, bg=C["card2"]).pack(anchor="w", pady=(6, 0))
             for s in found["suspects"]:
                 row = tk.Frame(box, bg=C["card2"])
                 row.pack(fill="x", pady=(8, 0))
@@ -6922,6 +7843,22 @@ class App:
             self.toast("Exporting…")
             self.bg(lambda: export_instance(inst, dest), lambda _r: self.toast("Exported"),
                     lambda e: self.toast(f"Export failed: {e}", "err"))
+
+    def update_pack(self, iid, info):
+        inst = load_json(INSTANCES / iid / "instance.json", None)
+        if not inst:
+            return
+        text = (f"Update “{inst['name']}” to {info['latest']}?\n\nYour worlds, screenshots and options stay as they are, and "
+                "worlds are backed up first. Mods and settings from the pack are replaced; a copy of what it replaces is "
+                "kept in the instance folder.")
+        if info.get("mc_changed"):
+            text += f"\n\nThis also moves Minecraft to {info.get('mc')}. Worlds can't always go back to an older version."
+        if not messagebox.askyesno("Update pack", text):
+            return
+        self.toast("Updating the pack…")
+        self.bg(lambda: update_modpack(inst, self.log, self.progress),
+                lambda r: (self.refresh_instances(select=r["id"]), self.toast(f"Updated to {info['latest']}")),
+                lambda e: self.toast(f"Update failed: {e}", "err"))
 
     def set_favorite(self, iid, on):
         inst = load_json(INSTANCES / iid / "instance.json", None)
@@ -7022,11 +7959,14 @@ class App:
             except Exception as e:  # noqa: BLE001
                 self.log(f"WARNING: could not update the cursor mod: {e}")
             save_instance(inst)
+            run_hook(inst, "pre_cmd", self.log)
             self.log(f"Launching as {acct['username']}...")
             proc = subprocess.Popen(cmd, cwd=str(game_dir), stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, errors="replace",
-                                    creationflags=NOWIN)
+                                    creationflags=NOWIN, env=launch_env(inst))
             self.q.put(("running", f"{inst['name']}"))
+            if inst.get("hide_launcher"):
+                self.root.after(0, self.root.withdraw)
             t0 = time.time()
             tail = []
             rpc = None
@@ -7046,6 +7986,9 @@ class App:
             code = proc.wait()
             if rpc:
                 rpc.close()
+            if inst.get("hide_launcher"):
+                self.root.after(0, self.root.deiconify)
+            run_hook(inst, "post_cmd", self.log)
             fresh = load_json(INSTANCES / inst["id"] / "instance.json", None) or inst
             fresh["playtime_s"] = int(fresh.get("playtime_s", 0)) + int(time.time() - t0)
             fresh["last_played"] = int(time.time())
@@ -7284,7 +8227,11 @@ def cli_instance_dict(i):
             "playtime_s": int(i.get("playtime_s", 0)), "last_played": int(i.get("last_played", 0)),
             "icon_path": str(icon) if icon else None, "perf": bool(i.get("perf_flags")), "hue": i.get("hue"),
             "java": i.get("java", ""), "jvm_args": i.get("jvm_args", ""),
-            "favorite": bool(i.get("favorite")), "group": i.get("group", "")}
+            "favorite": bool(i.get("favorite")), "group": i.get("group", ""),
+            "pack_tracked": bool((i.get("modpack") or {}).get("project")),
+            "pre_cmd": i.get("pre_cmd", ""), "post_cmd": i.get("post_cmd", ""), "env": i.get("env", ""),
+            "hide_launcher": bool(i.get("hide_launcher")),
+            "profiles": len(i.get("profiles") or {})}
 
 
 def cli_accounts():
@@ -7637,7 +8584,11 @@ def analyze_crash(inst, text=None):
         s["score"] += weight
 
     if "outofmemoryerror" in low:
-        issues.append({"kind": "memory", "message": "Minecraft ran out of memory. Give this instance more RAM in its settings."})
+        mem = {"kind": "memory", "message": "Minecraft ran out of memory. Give this instance more RAM in its settings."}
+        more = suggest_ram(inst)
+        if more:
+            mem["fixes"] = [{"label": f"Use {more} GB and retry", "args": ["update", inst["id"], "--ram", str(more)]}]
+        issues.append(mem)
     if "unsupportedclassversionerror" in low or "class file version" in low:
         issues.append({"kind": "java", "message": "The Java version doesn't match. Leave Java on Automatic in the instance settings."})
     if "exception in thread \"main\"" in low and "noclassdeffounderror" in low and not suspects:
@@ -8036,8 +8987,1066 @@ def import_modlist(text, name, log):
     return inst
 
 
+# --------------------------------------------------------------------------
+# Hosting your own servers, live server status, folder sync
+# --------------------------------------------------------------------------
+HOSTED = ROOT / "hosted_servers"
+HOST_KINDS = {"vanilla": "Vanilla", "fabric": "Fabric", "paper": "Paper"}
+HOST_PROPS = {  # editable server.properties keys -> validator
+    "server-port": r"\d{2,5}", "motd": r"[^\r\n]{0,120}", "max-players": r"\d{1,4}",
+    "difficulty": r"peaceful|easy|normal|hard", "gamemode": r"survival|creative|adventure|spectator",
+    "online-mode": r"true|false", "pvp": r"true|false", "white-list": r"true|false",
+    "view-distance": r"\d{1,2}", "level-seed": r"[^\r\n]{0,64}", "hardcore": r"true|false",
+    "enable-command-block": r"true|false", "allow-flight": r"true|false", "spawn-protection": r"\d{1,3}",
+}
+PAPER_API = "https://api.papermc.io/v2/projects/paper"
+
+
+def _host_dir(sid):
+    if not re.fullmatch(r"[a-z0-9_-]{1,64}", str(sid)):
+        raise IOError("Unknown server.")
+    d = HOSTED / sid
+    if not (d / "server.json").is_file():
+        raise IOError("That server doesn't exist.")
+    return d
+
+
+def host_load(sid):
+    d = _host_dir(sid)
+    return load_json(d / "server.json", {})
+
+
+def host_save(sid, data):
+    d = HOSTED / sid
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / "server.json.tmp"
+    tmp.write_text(json.dumps(data, indent=2))
+    os.replace(tmp, d / "server.json")
+
+
+def host_versions(kind):
+    """Minecraft versions you can host for this server type, newest first."""
+    if kind == "vanilla":
+        vs = [v["id"] for v in get_json(MANIFEST_URL)["versions"] if v["type"] == "release"]
+    elif kind == "fabric":
+        vs = [v["version"] for v in get_json(f"{FABRIC_META}/versions/game") if v.get("stable")]
+    elif kind == "paper":
+        vs = list(reversed(get_json(PAPER_API)["versions"]))
+        vs = [v for v in vs if re.fullmatch(r"\d+\.\d+(\.\d+)?", v)]
+    else:
+        raise IOError("Unknown server type.")
+    return vs[:60]
+
+
+def host_jar_source(kind, mc):
+    """-> (url, sha1 or None, sha256 or None, description)."""
+    if kind == "vanilla":
+        entry = next((v for v in get_json(MANIFEST_URL)["versions"] if v["id"] == mc), None)
+        if not entry:
+            raise IOError(f"Minecraft {mc} wasn't found.")
+        srv = get_json(entry["url"]).get("downloads", {}).get("server")
+        if not srv:
+            raise IOError(f"Minecraft {mc} has no server download.")
+        return srv["url"], srv.get("sha1"), None, f"Vanilla {mc}"
+    if kind == "fabric":
+        loaders = get_json(f"{FABRIC_META}/versions/loader/{mc}")
+        if not loaders:
+            raise IOError(f"Fabric doesn't support Minecraft {mc} yet.")
+        pick = next((l for l in loaders if l["loader"].get("stable")), loaders[0])["loader"]["version"]
+        installers = get_json(f"{FABRIC_META}/versions/installer")
+        inst_v = next((i for i in installers if i.get("stable")), installers[0])["version"]
+        return f"{FABRIC_META}/versions/loader/{mc}/{pick}/{inst_v}/server/jar", None, None, f"Fabric {pick} for {mc}"
+    if kind == "paper":
+        builds = get_json(f"{PAPER_API}/versions/{mc}/builds").get("builds", [])
+        stable = [b for b in builds if b.get("channel") == "default"] or builds
+        if not stable:
+            raise IOError(f"Paper has no build for Minecraft {mc}.")
+        b = stable[-1]
+        app = b["downloads"]["application"]
+        return (f"{PAPER_API}/versions/{mc}/builds/{b['build']}/downloads/{app['name']}", None, app.get("sha256"),
+                f"Paper build {b['build']} for {mc}")
+    raise IOError("Unknown server type.")
+
+
+def host_create(name, kind, mc, ram_gb=2, port=25565, accept_eula=False, log=lambda *_: None):
+    if kind not in HOST_KINDS:
+        raise IOError("Unknown server type.")
+    if not re.fullmatch(r"[\w.\-]{1,32}", str(mc)):
+        raise IOError("Invalid Minecraft version.")
+    port = int(port)
+    if not 1024 <= port <= 65535:
+        raise IOError("Choose a port between 1024 and 65535.")
+    name = (name or "").strip()[:50] or f"{HOST_KINDS[kind]} {mc}"
+    sid = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "server"
+    base, n = sid, 1
+    while (HOSTED / sid).exists():
+        n += 1
+        sid = f"{base}-{n}"
+    url, sha1, sha256, desc = host_jar_source(kind, mc)
+    d = HOSTED / sid
+    d.mkdir(parents=True)
+    try:
+        log(f"Downloading {desc}...")
+        jar = d / "server.jar"
+        download(url, jar, sha1)
+        if sha256 and hashlib.sha256(jar.read_bytes()).hexdigest() != sha256:
+            raise IOError("The downloaded server file didn't match its checksum, so it was discarded.")
+        (d / "server.properties").write_text(f"server-port={port}\nmotd={name}\n")
+        (d / "eula.txt").write_text("eula=true\n" if accept_eula else "eula=false\n")
+        host_save(sid, {"id": sid, "name": name, "kind": kind, "version": mc, "ram_gb": max(1, min(64, int(ram_gb))),
+                        "port": port, "created": int(time.time()), "jar": desc})
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    return host_load(sid)
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    if os.name == "nt":
+        import ctypes
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))   # QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(h)
+        return code.value == 259
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def host_running(sid):
+    run = load_json(_host_dir(sid) / "run.json", {})
+    if run.get("pid") and pid_alive(run["pid"]):
+        return True
+    (HOSTED / sid / "run.json").unlink(missing_ok=True)
+    return False
+
+
+def lan_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return ""
+
+
+def host_eula_ok(sid):
+    try:
+        return "eula=true" in (_host_dir(sid) / "eula.txt").read_text().lower().replace(" ", "")
+    except OSError:
+        return False
+
+
+def host_view(sid, ping=True):
+    s = host_load(sid)
+    run = host_running(sid)
+    out = {**s, "running": run, "eula": host_eula_ok(sid), "lan_ip": lan_ip(), "players": None, "max_players": None,
+           "props": host_props(sid)}
+    if run and ping:
+        try:
+            st = server_status("127.0.0.1", int(s["port"]), 0.6)
+            out["players"], out["max_players"] = st["online"], st["max"]
+        except Exception:  # noqa: BLE001  (still starting up)
+            out["starting"] = True
+    return out
+
+
+def host_list():
+    out = []
+    for p in sorted(HOSTED.glob("*/server.json")) if HOSTED.is_dir() else []:
+        try:
+            out.append(host_view(p.parent.name))
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def host_props(sid):
+    path = _host_dir(sid) / "server.properties"
+    vals = {}
+    if path.is_file():
+        for ln in path.read_text("utf-8", errors="replace").splitlines():
+            if "=" in ln and not ln.startswith("#"):
+                k, v = ln.split("=", 1)
+                if k in HOST_PROPS:
+                    vals[k] = v
+    return vals
+
+
+def host_set_props(sid, changes):
+    if host_running(sid):
+        raise IOError("Stop the server before changing its settings.")
+    path = _host_dir(sid) / "server.properties"
+    for k, v in changes.items():
+        if k not in HOST_PROPS or not re.fullmatch(HOST_PROPS[k], str(v)):
+            raise IOError(f"'{v}' isn't a valid value for {k}.")
+    lines = path.read_text("utf-8", errors="replace").splitlines() if path.is_file() else []
+    left = {k: str(v) for k, v in changes.items()}
+    for i, ln in enumerate(lines):
+        k = ln.split("=", 1)[0]
+        if k in left and "=" in ln:
+            lines[i] = f"{k}={left.pop(k)}"
+    lines += [f"{k}={v}" for k, v in left.items()]
+    path.write_text("\n".join(lines) + "\n", "utf-8")
+    if "server-port" in changes:
+        s = host_load(sid)
+        s["port"] = int(changes["server-port"])
+        host_save(sid, s)
+
+
+def host_update(sid, name=None, ram_gb=None, accept_eula=None):
+    s = host_load(sid)
+    if name is not None:
+        s["name"] = str(name).strip()[:50] or s["name"]
+    if ram_gb is not None:
+        s["ram_gb"] = max(1, min(64, int(ram_gb)))
+    host_save(sid, s)
+    if accept_eula is not None:
+        (HOSTED / sid / "eula.txt").write_text("eula=true\n" if accept_eula else "eula=false\n")
+
+
+def _port_free(port):
+    s = socket.socket()
+    try:
+        s.bind(("0.0.0.0", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _self_cmd(*args):
+    return [sys.executable] + ([] if getattr(sys, "frozen", False) else [os.path.abspath(__file__)]) + ["--cli"] + list(args)
+
+
+def host_start(sid, log=lambda *_: None):
+    s = host_load(sid)
+    d = HOSTED / sid
+    if host_running(sid):
+        raise IOError("This server is already running.")
+    if not host_eula_ok(sid):
+        raise IOError("You need to accept the Minecraft EULA before the server can start.")
+    if not _port_free(s["port"]):
+        raise IOError(f"Port {s['port']} is already in use. Pick another port in the server's settings.")
+    core = Core(log, lambda *_: None)
+    java = core.ensure_java(required_java_major(s["version"]), "")      # downloads the right Java if needed
+    (d / "console.log").write_bytes(b"")
+    (d / "console-in.txt").write_bytes(b"")
+    kw = {}
+    if os.name == "nt":
+        kw["creationflags"] = 0x00000008 | 0x00000200 | NOWIN      # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    p = subprocess.Popen(_self_cmd("host-run", sid, "--java=" + java), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=str(d), **kw)
+    (d / "run.json").write_text(json.dumps({"pid": p.pid, "started": int(time.time())}))
+    log(f"Starting {s['name']}...")
+
+
+def host_run(sid, java):
+    """Supervisor process: keeps the server alive, feeds it console commands, and cleans up when it exits."""
+    s = host_load(sid)
+    d = HOSTED / sid
+    out = open(d / "console.log", "ab", buffering=0)
+    cmd = [java, f"-Xmx{int(s['ram_gb'])}G", "-Xms512M", "-jar", "server.jar", "nogui"]
+    proc = subprocess.Popen(cmd, cwd=str(d), stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, creationflags=NOWIN)
+    (d / "run.json").write_text(json.dumps({"pid": os.getpid(), "child": proc.pid, "started": int(time.time())}))
+    offset, stopping = 0, None
+    while proc.poll() is None:
+        try:
+            with open(d / "console-in.txt", "rb") as f:
+                f.seek(offset)
+                data = f.read()
+                offset += len(data)
+        except OSError:
+            data = b""
+        for line in data.decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.lower() in ("stop", "/stop"):
+                stopping = stopping or time.time()
+            try:
+                proc.stdin.write((line + "\n").encode())
+                proc.stdin.flush()
+            except OSError:
+                pass
+        if stopping and time.time() - stopping > 60:
+            proc.terminate()
+        time.sleep(0.3)
+    s = host_load(sid)
+    s["last_exit"] = proc.returncode
+    s["last_run"] = int(time.time())
+    host_save(sid, s)
+    (d / "run.json").unlink(missing_ok=True)
+    return proc.returncode
+
+
+def host_command(sid, text):
+    if not host_running(sid):
+        raise IOError("The server isn't running.")
+    text = " ".join(str(text).split())[:300]
+    if text:
+        with open(_host_dir(sid) / "console-in.txt", "ab") as f:
+            f.write((text + "\n").encode())
+
+
+def host_stop(sid):
+    host_command(sid, "stop")
+
+
+def host_console(sid, since=0):
+    path = _host_dir(sid) / "console.log"
+    if not path.is_file():
+        return [], 0
+    size = path.stat().st_size
+    since = int(since)
+    if since < 0 or since > size:
+        since = 0
+    if size - since > 200_000:
+        since = size - 200_000
+    with open(path, "rb") as f:
+        f.seek(since)
+        data = f.read()
+    return data.decode("utf-8", "replace").splitlines(), since + len(data)
+
+
+def host_delete(sid):
+    if host_running(sid):
+        raise IOError("Stop the server before deleting it.")
+    shutil.rmtree(_host_dir(sid))
+
+
+# ---- live status of any server (Server List Ping) -----------------------------------------------------
+def _varint(n):
+    out = b""
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out += bytes([b | (0x80 if n else 0)])
+        if not n:
+            return out
+
+
+def _read_varint(sock):
+    n = 0
+    for i in range(5):
+        b = sock.recv(1)
+        if not b:
+            raise IOError("Connection closed.")
+        n |= (b[0] & 0x7F) << (7 * i)
+        if not b[0] & 0x80:
+            return n
+    raise IOError("Bad reply.")
+
+
+def _recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise IOError("Connection closed.")
+        buf += chunk
+    return buf
+
+
+def _flatten_motd(d):
+    if isinstance(d, str):
+        return d
+    if isinstance(d, list):
+        return "".join(_flatten_motd(x) for x in d)
+    if isinstance(d, dict):
+        return str(d.get("text", "")) + "".join(_flatten_motd(x) for x in d.get("extra", []))
+    return ""
+
+
+def server_status(address, port=None, timeout=3.0):
+    host = str(address).strip()
+    if port is None:
+        if host.count(":") == 1:
+            host, p = host.split(":")
+            port = int(p)
+        else:
+            port = 25565
+    t0 = time.time()
+    with socket.create_connection((host, int(port)), timeout) as s:
+        s.settimeout(timeout)
+        hb = host.encode()
+        body = b"\x00" + _varint(767) + _varint(len(hb)) + hb + int(port).to_bytes(2, "big") + _varint(1)
+        s.sendall(_varint(len(body)) + body + b"\x01\x00")
+        _read_varint(s)
+        if _read_varint(s) != 0:
+            raise IOError("Unexpected reply.")
+        ln = _read_varint(s)
+        if ln > 1_000_000:
+            raise IOError("Reply too large.")
+        data = json.loads(_recv_exact(s, ln).decode("utf-8", "replace"))
+        ping = None
+        try:
+            t1 = time.time()
+            s.sendall(b"\x09\x01" + int(t1 * 1000).to_bytes(8, "big"))
+            _read_varint(s)
+            _read_varint(s)
+            _recv_exact(s, 8)
+            ping = int((time.time() - t1) * 1000)
+        except Exception:  # noqa: BLE001
+            ping = int((time.time() - t0) * 1000)
+    pl = data.get("players") or {}
+    return {"online": int(pl.get("online", 0)), "max": int(pl.get("max", 0)), "ping": ping,
+            "version": str((data.get("version") or {}).get("name", "")), "motd": _flatten_motd(data.get("description", ""))[:200]}
+
+
+# ---- sync instance lists through a folder (Dropbox, iCloud Drive, a USB stick...) -------------------
+def sync_push(folder, log=lambda *_: None):
+    dest = Path(folder).expanduser() / "Spectra-sync"
+    dest.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for inst in list_instances():
+        try:
+            code = modlist_code(inst)
+        except Exception:  # noqa: BLE001
+            continue
+        (dest / f"{re.sub(r'[^A-Za-z0-9._-]+', '_', inst['id'])}.json").write_text(
+            json.dumps({"name": inst["name"], "mc": inst["version"], "loader": inst["loader"], "code": code,
+                        "updated": int(time.time())}))
+        n += 1
+    log(f"Saved {n} instance list(s) to {dest}.")
+    return n
+
+
+def sync_pull(folder, log=lambda *_: None):
+    src = Path(folder).expanduser() / "Spectra-sync"
+    if not src.is_dir():
+        raise IOError("No Spectra sync data was found in that folder.")
+    have = {i["name"].lower() for i in list_instances()}
+    made = 0
+    for p in sorted(src.glob("*.json")):
+        try:
+            d = json.loads(p.read_text())
+            if str(d["name"]).lower() in have:
+                continue
+            log(f"Recreating {d['name']}...")
+            import_modlist(d["code"], d["name"], log)
+            made += 1
+        except Exception as e:  # noqa: BLE001
+            log(f"WARNING: skipped {p.name}: {e}")
+    return made
+
+
+# ---- mod compatibility check ----------------------------------------------------------------------------
+def mod_compat(mc, loader, project_id):
+    """Will this Modrinth project work on this Minecraft version and loader, and what must be installed with it?"""
+    if not re.fullmatch(r"[A-Za-z0-9]{8}", str(project_id)):
+        raise IOError("Invalid project.")
+    vers = http_json(f"https://api.modrinth.com/v2/project/{project_id}/version?game_versions="
+                     + urllib.parse.quote(json.dumps([mc])) + "&loaders=" + urllib.parse.quote(json.dumps([loader])))
+    if not vers:
+        return {"ok": False, "reason": f"No version of this mod supports Minecraft {mc} on {LOADERS.get(loader, loader)}.",
+                "required": []}
+    v = vers[0]
+    req = [d["project_id"] for d in v.get("dependencies", []) if d.get("dependency_type") == "required" and d.get("project_id")]
+    inc = [d["project_id"] for d in v.get("dependencies", []) if d.get("dependency_type") == "incompatible" and d.get("project_id")]
+    return {"ok": True, "version": v.get("version_number", ""), "required": req, "incompatible": inc}
+
+
+def cli_hosts():
+    cli_emit(type="hosted_servers", servers=host_list())
+
+
 def cli_launch_check(iid):
     cli_emit(type="checks", checks=launch_checks(cli_inst(iid)))
+
+
+# --------------------------------------------------------------------------
+# Modpack updates, mod profiles, world tools, desktop update check
+# --------------------------------------------------------------------------
+def modrinth_lookup_by_file(path):
+    """Which Modrinth project/version is this .mrpack? None when it isn't a Modrinth-hosted file."""
+    try:
+        h = hashlib.sha1(Path(path).read_bytes()).hexdigest()
+        v = get_json(f"{MODRINTH}/version_file/{h}?algorithm=sha1")
+        return {"project": v["project_id"], "version_id": v["id"], "version_number": v.get("version_number", "")}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def check_pack_update(inst):
+    """Is there a newer release of the Modrinth pack this instance came from?"""
+    mp = inst.get("modpack") or {}
+    if mp.get("source") != "modrinth" or not mp.get("project") or not mp.get("version_id"):
+        return {"supported": False, "available": False}
+    versions = get_json(f"{MODRINTH}/project/{mp['project']}/version")
+    if not versions:
+        return {"supported": True, "available": False, "current": mp.get("version_number", "")}
+    latest = pick_version(versions)
+    cur = next((v for v in versions if v["id"] == mp["version_id"]), None)
+    same = latest["id"] == mp["version_id"]
+    newer = not cur or (latest.get("date_published", "") > cur.get("date_published", ""))
+    if same or not newer:
+        return {"supported": True, "available": False, "current": mp.get("version_number", "")}
+    games = latest.get("game_versions") or []
+    return {"supported": True, "available": True, "current": mp.get("version_number", ""),
+            "latest": latest.get("version_number", ""), "latest_id": latest["id"],
+            "notes": (latest.get("changelog") or "")[:2000],
+            "mc_changed": bool(games) and inst["version"] not in games, "mc": games[-1] if games else ""}
+
+
+def _fetch_pack_files(gdir, files, progress=None):
+    jobs = [(f["downloads"], _safe_dest(gdir, f["path"]), f.get("hashes", {}).get("sha1"), f.get("fileSize")) for f in files]
+
+    def fetch(job):
+        urls, dest, sha1, size = job
+        last = None
+        for u in urls:
+            try:
+                download(u, dest, sha1, size)
+                return
+            except Exception as e:  # noqa: BLE001
+                last = e
+        raise IOError(f"Could not download {dest.name}: {last}")
+    done = 0
+    with ThreadPoolExecutor(8) as ex:
+        for fut in as_completed([ex.submit(fetch, j) for j in jobs]):
+            fut.result()
+            done += 1
+            if progress and (done % 3 == 0 or done == len(jobs)):
+                progress(done, len(jobs), "Modpack files")
+
+
+def update_modpack(inst, log, progress=None):
+    """Move an installed Modrinth pack to its newest release. Worlds, screenshots, options and mods you
+    added yourself are left alone; everything it replaces is saved to pack-backups first."""
+    info = check_pack_update(inst)
+    if not info.get("available"):
+        raise IOError("This pack is already up to date.")
+    ver = get_json(f"{MODRINTH}/version/{info['latest_id']}")
+    f = next((x for x in ver["files"] if x["filename"].endswith(".mrpack")), None)
+    if not f:
+        raise IOError("The newest version isn't in the Modrinth (.mrpack) format.")
+    dest = ROOT / "packs" / f["filename"]
+    download(f["url"], dest, f["hashes"].get("sha1"), f.get("size"))
+    gdir = game_dir_of(inst)
+    mp = inst.setdefault("modpack", {})
+    cfg = load_json(CONFIG, {})
+    try:
+        auto_backup_worlds(inst, log, keep=int(cfg.get("backups_keep", 3)))
+    except Exception as e:  # noqa: BLE001
+        log(f"WARNING: world backup skipped: {e}")
+    bdir = INSTANCES / inst["id"] / "pack-backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    snap = bdir / f"before-{re.sub(r'[^A-Za-z0-9._-]+', '_', mp.get('version_number') or 'old')}-{stamp}.zip"
+    with zipfile.ZipFile(snap, "w", zipfile.ZIP_DEFLATED) as z:
+        for sub in ("mods", "config", "resourcepacks", "shaderpacks"):
+            for p in (gdir / sub).rglob("*") if (gdir / sub).is_dir() else []:
+                if p.is_file():
+                    z.write(p, str(p.relative_to(gdir)).replace("\\", "/"))
+    with zipfile.ZipFile(dest) as z:
+        idx = json.loads(z.read("modrinth.index.json"))
+        deps = idx.get("dependencies", {})
+        files = [x for x in idx.get("files", []) if (x.get("env") or {}).get("client") != "unsupported"]
+        new_paths = {x["path"] for x in files}
+        log(f"Updating '{inst['name']}' to {info['latest']}...")
+        disabled = set()
+        for old in mp.get("files", []):
+            p = _safe_dest(gdir, old)
+            if old not in new_paths:
+                p.unlink(missing_ok=True)
+                p.with_name(p.name + ".disabled").unlink(missing_ok=True)
+            elif p.with_name(p.name + ".disabled").exists():
+                p.with_name(p.name + ".disabled").unlink(missing_ok=True)
+                disabled.add(old)
+        _fetch_pack_files(gdir, files, progress)
+        for old in disabled:            # you had turned this one off; keep it off
+            p = _safe_dest(gdir, old)
+            if p.exists():
+                p.rename(p.with_name(p.name + ".disabled"))
+        keep = {"options.txt", "servers.dat"}
+        for prefix in ("overrides/", "client-overrides/"):
+            for entry in z.infolist():
+                if entry.filename.startswith(prefix) and not entry.is_dir():
+                    rel = entry.filename[len(prefix):]
+                    out = _safe_dest(gdir, rel)
+                    if rel in keep and out.exists():
+                        continue
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    with z.open(entry) as src, open(out, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+    if deps.get("minecraft"):
+        inst["version"] = deps["minecraft"]
+    for key, name in (("fabric-loader", "fabric"), ("quilt-loader", "quilt"), ("forge", "forge"), ("neoforge", "neoforge")):
+        if key in deps:
+            inst["loader"], inst["loader_version"] = name, deps[key]
+    mp.update(version=idx.get("versionId", ""), version_id=info["latest_id"], version_number=info["latest"],
+              files=[x["path"] for x in files])
+    save_instance(inst)
+    log(f"'{inst['name']}' is now on {info['latest']}.")
+    return inst
+
+
+# ---- mod profiles ------------------------------------------------------------------------------
+def _profile_scan(inst):
+    d = game_dir_of(inst) / "mods"
+    on, off = [], []
+    if d.is_dir():
+        for p in sorted(d.iterdir()):
+            if p.name.endswith(".jar"):
+                on.append(p.name)
+            elif p.name.endswith(".jar.disabled"):
+                off.append(p.name[:-len(".disabled")])
+    return on, off
+
+
+def profile_list(inst):
+    return [{"name": n, "on": len(p.get("on", [])), "off": len(p.get("off", []))}
+            for n, p in sorted((inst.get("profiles") or {}).items())]
+
+
+def profile_save(inst, name):
+    name = (name or "").strip()[:40]
+    if not name:
+        raise IOError("Give the profile a name.")
+    profiles = inst.setdefault("profiles", {})
+    if name not in profiles and len(profiles) >= 30:
+        raise IOError("That's the maximum of 30 profiles. Delete one first.")
+    on, off = _profile_scan(inst)
+    profiles[name] = {"on": on, "off": off}
+    save_instance(inst)
+
+
+def profile_apply(inst, name):
+    prof = (inst.get("profiles") or {}).get(name)
+    if not prof:
+        raise IOError("That profile no longer exists.")
+    d = game_dir_of(inst) / "mods"
+    changed = 0
+    for fn in prof.get("on", []):
+        off = d / (fn + ".disabled")
+        if off.exists() and not (d / fn).exists():
+            off.rename(d / fn)
+            changed += 1
+    for fn in prof.get("off", []):
+        on = d / fn
+        if on.exists() and not (d / (fn + ".disabled")).exists():
+            on.rename(d / (fn + ".disabled"))
+            changed += 1
+    return changed
+
+
+def profile_delete(inst, name):
+    if name in (inst.get("profiles") or {}):
+        del inst["profiles"][name]
+        save_instance(inst)
+
+
+# ---- world tools ---------------------------------------------------------------------------------
+def _read_level(path):
+    import gzip
+    return _NBT.loads(gzip.decompress(Path(path).read_bytes()))
+
+
+def _nbt_get(comp, *names):
+    cur = comp
+    for n in names:
+        if not isinstance(cur, tuple) or cur[0] != "compound" or n not in cur[1]:
+            return None
+        cur = cur[1][n][1]
+    return cur
+
+
+def world_info(inst, world):
+    wdir = game_dir_of(inst) / "saves" / Path(world).name
+    lvl = wdir / "level.dat"
+    if not lvl.is_file():
+        raise IOError("That world no longer exists.")
+    out = {"folder": wdir.name, "name": wdir.name, "seed": None, "gamemode": "", "hardcore": False,
+           "difficulty": "", "version": "", "last_played": int(lvl.stat().st_mtime), "size": dir_size(wdir)}
+    try:
+        data = _read_level(lvl)[1]["Data"][1]
+        d = lambda *k: _nbt_get(data, *k)  # noqa: E731
+        out["name"] = d("LevelName") or out["name"]
+        seed = d("RandomSeed")
+        if seed is None:
+            seed = d("WorldGenSettings", "seed")
+        out["seed"] = seed
+        gt = d("GameType")
+        out["gamemode"] = {0: "Survival", 1: "Creative", 2: "Adventure", 3: "Spectator"}.get(gt, "")
+        out["hardcore"] = bool(d("hardcore"))
+        out["difficulty"] = {0: "Peaceful", 1: "Easy", 2: "Normal", 3: "Hard"}.get(d("Difficulty"), "")
+        out["version"] = d("Version", "Name") or ""
+        lp = d("LastPlayed")
+        if isinstance(lp, int) and lp > 0:
+            out["last_played"] = lp // 1000
+    except Exception:  # noqa: BLE001  (a world we can't read still lists, just with less detail)
+        pass
+    return out
+
+
+def _set_level_name(wdir, name):
+    import gzip
+    p = Path(wdir) / "level.dat"
+    root = _read_level(p)
+    data = root[1]["Data"][1]
+    data[1]["LevelName"] = (_NBT.STRING, name)
+    tmp = p.with_name("level.dat.tmp")
+    tmp.write_bytes(gzip.compress(_NBT.dumps(root)))
+    shutil.copyfile(p, p.with_name("level.dat_spectra_old"))
+    os.replace(tmp, p)
+
+
+def world_rename(inst, world, new):
+    new = (new or "").strip()
+    if not new or len(new) > 64 or any(c in new for c in '/\\:*?"<>|') or new in (".", ".."):
+        raise IOError("Use a name without slashes or special characters.")
+    saves = game_dir_of(inst) / "saves"
+    src = saves / Path(world).name
+    if not (src / "level.dat").is_file():
+        raise IOError("That world no longer exists.")
+    dst = saves / new
+    if dst.exists():
+        raise IOError("A world with that name already exists.")
+    src.rename(dst)
+    try:
+        _set_level_name(dst, new)
+    except Exception:  # noqa: BLE001  (the folder is renamed; the in-game title stays as it was)
+        pass
+    return new
+
+
+def restore_backup_copy(inst, zip_path, world=None):
+    """Unpack one world from a backup next to the current one, so the two can be compared."""
+    saves = game_dir_of(inst) / "saves"
+    saves.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as z:
+        tops = sorted({n.split("/")[0] for n in z.namelist() if n.strip("/")})
+        if world:
+            tops = [w for w in tops if w == world]
+        if not tops:
+            raise IOError("That world isn't in this backup.")
+        made = []
+        for w in tops:
+            new = f"{w} (restored {time.strftime('%Y-%m-%d %H%M%S')})"
+            for info in z.infolist():
+                if info.is_dir() or info.filename.split("/")[0] != w:
+                    continue
+                dest = _safe_dest(saves / new, info.filename[len(w) + 1:])
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(info) as src, open(dest, "wb") as out:
+                    shutil.copyfileobj(src, out)
+            try:
+                _set_level_name(saves / new, new)
+            except Exception:  # noqa: BLE001
+                pass
+            made.append(new)
+    return made
+
+
+# ---- crash -> more memory --------------------------------------------------------------------------
+def suggest_ram(inst):
+    cur = int(inst.get("ram_gb", 4))
+    total = physical_ram_gb()
+    cap = min(16, int(total * 0.6)) if total else 16
+    new = min(max(cur + 2, int(cur * 1.5)), cap)
+    return new if new > cur else None
+
+
+# ---- the Windows/Linux launcher's own update check -----------------------------------------------
+DESKTOP_MANIFEST = "https://github.com/mcpacks-site/Spectra-launcher/releases/latest/download/desktop-latest.json"
+DESKTOP_RELEASES_PAGE = "https://github.com/mcpacks-site/Spectra-launcher/releases/latest"
+
+
+def _ver_tuple(text):
+    return tuple(int(x) for x in re.findall(r"\d+", str(text))[:4])
+
+
+def check_desktop_update(current=None):
+    """Is a newer Windows/Linux launcher out? Only ever points at our own releases page."""
+    try:
+        data = json.loads(http_get(DESKTOP_MANIFEST, 15))
+        latest = str(data.get("version", "")).strip()
+        if latest and _ver_tuple(latest) > _ver_tuple(current or APP_VERSION):
+            return {"available": True, "version": latest, "notes": str(data.get("notes", ""))[:1500],
+                    "page": DESKTOP_RELEASES_PAGE}
+    except Exception:  # noqa: BLE001  (no internet or no manifest yet: stay quiet)
+        pass
+    return {"available": False}
+
+
+def cli_pack_check(iid):
+    cli_emit(type="pack_update", **check_pack_update(cli_inst(iid)))
+
+
+def cli_pack_update(iid):
+    inst = update_modpack(cli_inst(iid), cli_log, cli_progress)
+    cli_emit(type="instance", instance=cli_instance_dict(load_json(INSTANCES / inst["id"] / "instance.json", inst)))
+
+
+def cli_profiles(iid):
+    cli_emit(type="profiles", profiles=profile_list(cli_inst(iid)))
+
+
+def cli_world_info(iid):
+    inst = cli_inst(iid)
+    cli_emit(type="world_info", worlds=[world_info(inst, w) for w in list_worlds(inst)])
+
+
+# --------------------------------------------------------------------------
+# Snapshots, search across instances, launch hooks, resource pack order, no-connection helpers
+# --------------------------------------------------------------------------
+SNAP_DIRS = ("mods", "config", "resourcepacks", "shaderpacks")
+SNAP_FILES = ("options.txt", "servers.dat")
+SNAP_FIELDS = ("version", "loader", "loader_version", "mods", "modpack")
+
+
+def _snap_dir(inst):
+    return INSTANCES / inst["id"] / "snapshots"
+
+
+def snapshot_create(inst, name="", auto=False):
+    """Save mods, config, packs, options and the instance's version info (never worlds) to one zip."""
+    gdir = game_dir_of(inst)
+    sdir = _snap_dir(inst)
+    sdir.mkdir(parents=True, exist_ok=True)
+    label = (name or "").strip()[:60] or ("Automatic" if auto else "Snapshot")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", label)[:40]
+    path = sdir / f"{time.strftime('%Y%m%d-%H%M%S')}{'-auto' if auto else ''}-{slug}.zip"
+    n = 1
+    while path.exists():
+        n += 1
+        path = path.with_name(f"{path.stem}-{n}.zip")
+    tmp = path.with_suffix(".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        for sub in SNAP_DIRS:
+            base = gdir / sub
+            if base.is_dir():
+                for p in base.rglob("*"):
+                    if p.is_file():
+                        z.write(p, str(p.relative_to(gdir)).replace("\\", "/"))
+        for fn in SNAP_FILES:
+            if (gdir / fn).is_file():
+                z.write(gdir / fn, fn)
+        z.writestr("spectra-instance.json", json.dumps({k: inst.get(k) for k in SNAP_FIELDS if k in inst}))
+        z.comment = json.dumps({"label": label, "auto": bool(auto), "created": int(time.time())}).encode()
+    os.replace(tmp, path)
+    if auto:                                    # keep only the newest five automatic ones
+        autos = sorted(p for p in sdir.glob("*-auto-*.zip"))
+        for old in autos[:-5]:
+            old.unlink(missing_ok=True)
+    return path
+
+
+def snapshot_list(inst):
+    out = []
+    sdir = _snap_dir(inst)
+    for p in sorted(sdir.glob("*.zip"), reverse=True) if sdir.is_dir() else []:
+        meta = {}
+        try:
+            with zipfile.ZipFile(p) as z:
+                meta = json.loads(z.comment.decode() or "{}")
+        except Exception:  # noqa: BLE001
+            pass
+        out.append({"name": p.name, "label": meta.get("label", p.stem), "auto": bool(meta.get("auto")),
+                    "created": int(meta.get("created") or p.stat().st_mtime), "size": p.stat().st_size})
+    return out
+
+
+def snapshot_restore(inst, fname, log=lambda *_: None):
+    z_path = _snap_dir(inst) / Path(fname).name
+    if not z_path.is_file():
+        raise IOError("That snapshot no longer exists.")
+    snapshot_create(inst, "Before restoring", auto=True)      # so a restore can itself be undone
+    gdir = game_dir_of(inst)
+    with zipfile.ZipFile(z_path) as z:
+        names = [i for i in z.infolist() if not i.is_dir()]
+        for sub in SNAP_DIRS:
+            if (gdir / sub).is_dir():
+                shutil.rmtree(gdir / sub)
+        for info in names:
+            if info.filename == "spectra-instance.json":
+                continue
+            dest = _safe_dest(gdir, info.filename)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(info) as src, open(dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+        try:
+            meta = json.loads(z.read("spectra-instance.json"))
+        except KeyError:
+            meta = {}
+    for k in SNAP_FIELDS:
+        if k in meta:
+            inst[k] = meta[k]
+    save_instance(inst)
+    log(f"Restored snapshot '{z_path.stem}'.")
+
+
+def snapshot_delete(inst, fname):
+    (_snap_dir(inst) / Path(fname).name).unlink(missing_ok=True)
+
+
+# ---- search across everything --------------------------------------------------------------------
+def search_all(query, limit=60):
+    q = (query or "").strip().lower()
+    if len(q) < 2:
+        return []
+    out = []
+    for inst in list_instances():
+        base = {"instance_id": inst["id"], "instance_name": inst["name"]}
+        if q in inst["name"].lower():
+            out.append({**base, "kind": "instance", "label": inst["name"], "detail": f"Minecraft {inst['version']}"})
+        gdir = game_dir_of(inst)
+        for sub, kind in (("mods", "mod"), ("resourcepacks", "resource pack"), ("shaderpacks", "shader")):
+            d = gdir / sub
+            if d.is_dir():
+                for p in sorted(d.iterdir()):
+                    nm = re.sub(r"\.(jar|zip)(\.disabled)?$", "", p.name)
+                    if q in nm.lower():
+                        out.append({**base, "kind": kind, "label": nm,
+                                    "detail": "turned off" if p.name.endswith(".disabled") else ""})
+        d = gdir / "saves"
+        if d.is_dir():
+            for p in sorted(d.iterdir()):
+                if p.is_dir() and q in p.name.lower():
+                    out.append({**base, "kind": "world", "label": p.name, "detail": ""})
+        try:
+            for sv in list_servers(inst):
+                if q in sv["name"].lower() or q in sv["ip"].lower():
+                    out.append({**base, "kind": "server", "label": sv["name"] or sv["ip"], "detail": sv["ip"]})
+        except Exception:  # noqa: BLE001
+            pass
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
+# ---- launch options: commands before/after, environment, hide the launcher ----------------------
+def launch_env(inst):
+    env = dict(os.environ)
+    for line in str(inst.get("env") or "").splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                env[k] = v.strip()
+    return env
+
+
+def run_hook(inst, which, log):
+    """Run the instance's pre-launch ('pre_cmd') or post-exit ('post_cmd') command. A failed pre command stops the launch."""
+    cmd = str(inst.get(which) or "").strip()
+    if not cmd:
+        return
+    label = "before launch" if which == "pre_cmd" else "after the game"
+    log(f"Running your command {label}...")
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=str(game_dir_of(inst)), env=launch_env(inst), capture_output=True,
+                           text=True, errors="replace", timeout=120, creationflags=NOWIN)
+    except Exception as e:  # noqa: BLE001
+        if which == "pre_cmd":
+            raise IOError(f"Your pre-launch command couldn't run: {e}")
+        log(f"WARNING: post-exit command failed: {e}")
+        return
+    for ln in (r.stdout + r.stderr).splitlines()[-20:]:
+        log(ln)
+    if r.returncode != 0:
+        if which == "pre_cmd":
+            raise IOError(f"Your pre-launch command failed (exit {r.returncode}), so the game wasn't started.")
+        log(f"WARNING: post-exit command exited with {r.returncode}")
+
+
+def refresh_account_or_keep(acct, log):
+    """Renew the sign-in. If there's no connection but we still hold a saved session, carry on with it:
+    single-player works, and multiplayer will say the session is stale."""
+    auth = MSAuth()
+    try:
+        return auth.minecraft_account(auth.refresh(acct["refresh_token"])), True
+    except (IOError, OSError) as e:
+        if acct.get("access_token") and isinstance(e, (urllib.error.URLError, socket.timeout, ConnectionError, TimeoutError)):
+            log("Couldn't reach Microsoft, so Spectra is using your saved sign-in. Single-player works; online play may not.")
+            return acct, False
+        raise
+
+
+# ---- resource pack order -----------------------------------------------------------------------------
+def _read_option_list(opts_path, key):
+    try:
+        for line in opts_path.read_text("utf-8", errors="replace").splitlines():
+            if line.startswith(key + ":"):
+                val = json.loads(line[len(key) + 1:])
+                if isinstance(val, list):
+                    return [str(x) for x in val]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def pack_order(inst):
+    gdir = game_dir_of(inst)
+    rp = gdir / "resourcepacks"
+    files = sorted(p.name for p in rp.iterdir() if p.is_dir() or p.suffix.lower() == ".zip") if rp.is_dir() else []
+    enabled = _read_option_list(gdir / "options.txt", "resourcePacks")
+    out, seen = [], set()
+    for e in enabled:
+        if e.startswith("file/"):
+            if e[5:] not in files:
+                continue
+            out.append({"id": e, "name": e[5:], "enabled": True, "builtin": False})
+        else:
+            out.append({"id": e, "name": e, "enabled": True, "builtin": True})
+        seen.add(e)
+    for fn in files:
+        if "file/" + fn not in seen:
+            out.append({"id": "file/" + fn, "name": fn, "enabled": False, "builtin": False})
+    return out
+
+
+def pack_set_order(inst, ids):
+    gdir = game_dir_of(inst)
+    rp = gdir / "resourcepacks"
+    files = {p.name for p in rp.iterdir()} if rp.is_dir() else set()
+    clean = []
+    for e in ids:
+        e = str(e)
+        if e.startswith("file/"):
+            if e[5:] in files and e not in clean:
+                clean.append(e)
+        elif re.fullmatch(r"[a-z0-9_:.-]{1,64}", e) and ".." not in e and e not in clean:
+            clean.append(e)
+    if "vanilla" in _read_option_list(gdir / "options.txt", "resourcePacks") and "vanilla" not in clean:
+        clean.insert(0, "vanilla")
+    line = "resourcePacks:" + json.dumps(clean, separators=(",", ":"))
+    path = gdir / "options.txt"
+    lines = path.read_text("utf-8", errors="replace").splitlines() if path.is_file() else []
+    for i, ln in enumerate(lines):
+        if ln.startswith("resourcePacks:"):
+            lines[i] = line
+            break
+    else:
+        lines.append(line)
+    path.write_text("\n".join(lines) + "\n", "utf-8")
+
+
+def cli_snapshots(iid):
+    cli_emit(type="snapshots", snapshots=snapshot_list(cli_inst(iid)))
+
+
+def cli_search_all(query):
+    cli_emit(type="search_results", results=search_all(query))
+
+
+def cli_pack_order(iid):
+    cli_emit(type="pack_order", packs=pack_order(cli_inst(iid)))
 
 
 def cli_servers(iid):
@@ -8055,9 +10064,9 @@ def cli_launch(iid, account_key=None, server=None):
         raise IOError("That instance no longer exists.")
     acct = cli_pick_account(account_key)
     if time.time() >= acct.get("expires_at", 0) - 300:
-        auth = MSAuth()
-        acct = auth.minecraft_account(auth.refresh(acct["refresh_token"]))
-        cli_save_account(acct, make_current=False)
+        acct, renewed = refresh_account_or_keep(acct, cli_log)
+        if renewed:
+            cli_save_account(acct, make_current=False)
     cli_emit(type="phase", phase="preparing")
     cfg_now = load_json(CONFIG, {})
     if cfg_now.get("auto_backup", True):
@@ -8075,9 +10084,10 @@ def cli_launch(iid, account_key=None, server=None):
     except Exception as e:  # noqa: BLE001
         cli_log(f"WARNING: could not update the cursor mod: {e}")
     save_instance(inst)
+    run_hook(inst, "pre_cmd", cli_log)
     cli_log(f"Launching as {acct['username']}...")
     proc = subprocess.Popen(cmd, cwd=str(game_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, errors="replace", creationflags=NOWIN)
+                            text=True, errors="replace", creationflags=NOWIN, env=launch_env(inst))
     cli_emit(type="running", name=inst["name"])
     try:
         import signal
@@ -8100,6 +10110,7 @@ def cli_launch(iid, account_key=None, server=None):
     code = proc.wait()
     if rpc:
         rpc.close()
+    run_hook(inst, "post_cmd", cli_log)
     fresh = load_json(INSTANCES / iid / "instance.json", None) or inst
     fresh["playtime_s"] = int(fresh.get("playtime_s", 0)) + int(time.time() - t0)
     fresh["last_played"] = int(time.time())
@@ -8123,7 +10134,7 @@ def cli_create(name, version, loader, boost):
     cli_emit(type="instance", instance=cli_instance_dict(load_json(INSTANCES / inst["id"] / "instance.json", inst)))
 
 
-def cli_search(source, query, limit):
+def cli_search(source, query, limit, mc="", loader="", sort=""):
     if source == "curseforge":
         key = load_json(CONFIG, {}).get("curseforge_key") or os.environ.get("SPECTRA_CURSEFORGE_KEY", "")
         if not key:
@@ -8133,9 +10144,14 @@ def cli_search(source, query, limit):
         for h in hits:
             h["source"] = "curseforge"
     else:
+        facets = [["project_type:modpack"]]
+        if re.fullmatch(r"[0-9][0-9A-Za-z.\-]{0,20}", mc or ""):
+            facets.append([f"versions:{mc}"])
+        if loader in ("fabric", "quilt", "forge", "neoforge"):
+            facets.append([f"categories:{loader}"])
+        index = sort if sort in ("relevance", "downloads", "follows", "newest", "updated") else ("relevance" if query else "downloads")
         data = get_json(f"{MODRINTH}/search?" + urllib.parse.urlencode(
-            {"query": query, "facets": json.dumps([["project_type:modpack"]]), "limit": limit,
-             "index": "relevance" if query else "downloads"}))
+            {"query": query, "facets": json.dumps(facets), "limit": limit, "index": index}))
         hits = [ModpacksPage.norm_mr(h) for h in data.get("hits", [])]
     cli_emit(type="packs", source=source, packs=hits)
 
@@ -8338,7 +10354,8 @@ def find_mod_updates(inst):
         pick = pick_version(versions)
         f = next((x for x in pick["files"] if x.get("primary")), pick["files"][0])
         if f["filename"] != cur:
-            out.append({"id": pid, "title": titles.get(pid, pid), "current": cur, "latest": f["filename"]})
+            out.append({"id": pid, "title": titles.get(pid, pid), "current": cur, "latest": f["filename"],
+                        "version": pick.get("version_number", ""), "changelog": (pick.get("changelog") or "").strip()[:700]})
     return out, len(tracked)
 
 
@@ -8346,6 +10363,10 @@ def apply_mod_updates(inst, only, log):
     mods_dir = game_dir_of(inst) / "mods"
     tracked = inst.setdefault("mods", {})
     seen = set()
+    try:
+        snapshot_create(inst, "Before mod update", auto=True)
+    except Exception as e:  # noqa: BLE001
+        log(f"WARNING: snapshot skipped: {e}")
     for pid in (only or [p for p in list(tracked) if not str(p).startswith("cf:")]):
         install_project(inst["version"], pid, mods_dir, tracked, log, seen, loader_of(inst))
     save_instance(inst)
@@ -8400,6 +10421,74 @@ def cli_main(argv):
     p = sub.add_parser("support-bundle")
     p.add_argument("id")
     p.add_argument("--out", required=True)
+    for name in ("pack-check", "pack-update", "profiles", "world-info"):
+        p = sub.add_parser(name)
+        p.add_argument("id")
+    for name in ("profile-save", "profile-apply", "profile-delete"):
+        p = sub.add_parser(name)
+        p.add_argument("id")
+        p.add_argument("--name", required=True)
+    p = sub.add_parser("world-rename")
+    p.add_argument("id")
+    p.add_argument("--world", required=True)
+    p.add_argument("--to", required=True)
+    p = sub.add_parser("world-restore-copy")
+    p.add_argument("id")
+    p.add_argument("--backup", required=True)
+    p.add_argument("--world")
+    sub.add_parser("desktop-update-check")
+    for name in ("snapshots", "packs-order"):
+        p = sub.add_parser(name)
+        p.add_argument("id")
+    p = sub.add_parser("snapshot-create")
+    p.add_argument("id")
+    p.add_argument("--name", default="")
+    for name in ("snapshot-restore", "snapshot-delete"):
+        p = sub.add_parser(name)
+        p.add_argument("id")
+        p.add_argument("--snap", required=True)
+    p = sub.add_parser("packs-set-order")
+    p.add_argument("id")
+    p.add_argument("--order", required=True)
+    p = sub.add_parser("host-versions")
+    p.add_argument("kind")
+    sub.add_parser("hosts")
+    p = sub.add_parser("host-create")
+    p.add_argument("--name", default="")
+    p.add_argument("--kind", required=True)
+    p.add_argument("--mc", required=True)
+    p.add_argument("--ram", type=int, default=2)
+    p.add_argument("--port", type=int, default=25565)
+    p.add_argument("--eula", choices=["yes", "no"], default="no")
+    for name in ("host-start", "host-stop", "host-delete", "host-props", "host-console"):
+        p = sub.add_parser(name)
+        p.add_argument("id")
+        if name == "host-console":
+            p.add_argument("--since", type=int, default=0)
+    p = sub.add_parser("host-run")
+    p.add_argument("id")
+    p.add_argument("--java", required=True)
+    p = sub.add_parser("host-command")
+    p.add_argument("id")
+    p.add_argument("--text", required=True)
+    p = sub.add_parser("host-update")
+    p.add_argument("id")
+    p.add_argument("--name")
+    p.add_argument("--ram", type=int)
+    p.add_argument("--eula", choices=["yes", "no"])
+    p.add_argument("--props")
+    p = sub.add_parser("server-status")
+    p.add_argument("--address", required=True)
+    p = sub.add_parser("sync-push")
+    p.add_argument("--folder", required=True)
+    p = sub.add_parser("sync-pull")
+    p.add_argument("--folder", required=True)
+    p = sub.add_parser("mod-compat")
+    p.add_argument("--mc", required=True)
+    p.add_argument("--loader", required=True)
+    p.add_argument("--project", required=True)
+    p = sub.add_parser("search-all")
+    p.add_argument("query")
     p = sub.add_parser("modlist-export")
     p.add_argument("id")
     p.add_argument("--out")
@@ -8421,6 +10510,9 @@ def cli_main(argv):
     p.add_argument("--source", default="modrinth", choices=("modrinth", "curseforge"))
     p.add_argument("--query", default="")
     p.add_argument("--limit", type=int, default=30)
+    p.add_argument("--mc", default="")
+    p.add_argument("--loader", default="")
+    p.add_argument("--sort", default="")
     p = sub.add_parser("install-pack")
     p.add_argument("--source", default="modrinth", choices=("modrinth", "curseforge"))
     p.add_argument("id")
@@ -8435,6 +10527,10 @@ def cli_main(argv):
     p.add_argument("--jvm")
     p.add_argument("--favorite", choices=("on", "off"))
     p.add_argument("--group")
+    p.add_argument("--pre")
+    p.add_argument("--post")
+    p.add_argument("--env")
+    p.add_argument("--hide", choices=("on", "off"))
     p = sub.add_parser("mods-check")
     p.add_argument("id")
     p = sub.add_parser("mods-update")
@@ -8550,7 +10646,7 @@ def cli_main(argv):
             cli_emit(type="versions", loader=a.loader,
                      versions=[{"version": v, "stable": bool(s)} for v, s in list_game_versions(a.loader)])
         elif a.cmd == "search":
-            cli_search(a.source, a.query.strip(), a.limit)
+            cli_search(a.source, a.query.strip(), a.limit, a.mc, a.loader, a.sort)
         elif a.cmd == "install-pack":
             if a.source == "curseforge":
                 key = load_json(CONFIG, {}).get("curseforge_key", "")
@@ -8584,6 +10680,14 @@ def cli_main(argv):
                 inst["favorite"] = a.favorite == "on"
             if a.group is not None:
                 inst["group"] = a.group.strip()[:40]
+            if a.pre is not None:
+                inst["pre_cmd"] = a.pre.strip()[:500]
+            if a.post is not None:
+                inst["post_cmd"] = a.post.strip()[:500]
+            if a.env is not None:
+                inst["env"] = a.env.strip()[:2000]
+            if a.hide:
+                inst["hide_launcher"] = a.hide == "on"
             if a.icon:
                 src = Path(a.icon)
                 if src.suffix.lower() not in (".png", ".gif") or not src.is_file():
@@ -8627,6 +10731,94 @@ def cli_main(argv):
                 raise IOError("That world no longer exists.")
             shutil.rmtree(game_dir_of(inst) / "saves" / a.world, ignore_errors=True)
             cli_worlds(a.id)
+        elif a.cmd == "pack-check":
+            cli_pack_check(a.id)
+        elif a.cmd == "pack-update":
+            cli_pack_update(a.id)
+        elif a.cmd == "profiles":
+            cli_profiles(a.id)
+        elif a.cmd == "profile-save":
+            profile_save(cli_inst(a.id), a.name)
+            cli_profiles(a.id)
+        elif a.cmd == "profile-apply":
+            n = profile_apply(cli_inst(a.id), a.name)
+            cli_emit(type="profile_applied", changed=n)
+        elif a.cmd == "profile-delete":
+            profile_delete(cli_inst(a.id), a.name)
+            cli_profiles(a.id)
+        elif a.cmd == "world-info":
+            cli_world_info(a.id)
+        elif a.cmd == "world-rename":
+            world_rename(cli_inst(a.id), a.world, a.to)
+            cli_worlds(a.id)
+        elif a.cmd == "world-restore-copy":
+            inst = cli_inst(a.id)
+            z = INSTANCES / a.id / "backups" / Path(a.backup).name
+            if not z.is_file():
+                raise IOError("That backup no longer exists.")
+            restore_backup_copy(inst, z, a.world)
+            cli_worlds(a.id)
+        elif a.cmd == "snapshots":
+            cli_snapshots(a.id)
+        elif a.cmd == "snapshot-create":
+            snapshot_create(cli_inst(a.id), a.name)
+            cli_snapshots(a.id)
+        elif a.cmd == "snapshot-restore":
+            snapshot_restore(cli_inst(a.id), a.snap, cli_log)
+            cli_snapshots(a.id)
+        elif a.cmd == "snapshot-delete":
+            snapshot_delete(cli_inst(a.id), a.snap)
+            cli_snapshots(a.id)
+        elif a.cmd == "packs-order":
+            cli_pack_order(a.id)
+        elif a.cmd == "packs-set-order":
+            pack_set_order(cli_inst(a.id), json.loads(a.order))
+            cli_pack_order(a.id)
+        elif a.cmd == "host-versions":
+            cli_emit(type="host_versions", versions=host_versions(a.kind))
+        elif a.cmd == "hosts":
+            cli_hosts()
+        elif a.cmd == "host-create":
+            cli_emit(type="host_created", server=host_create(a.name, a.kind, a.mc, a.ram, a.port, a.eula == "yes", cli_log))
+        elif a.cmd == "host-start":
+            host_start(a.id, cli_log)
+            cli_hosts()
+        elif a.cmd == "host-stop":
+            host_stop(a.id)
+            cli_hosts()
+        elif a.cmd == "host-delete":
+            host_delete(a.id)
+            cli_hosts()
+        elif a.cmd == "host-props":
+            cli_emit(type="host_props", props=host_props(a.id))
+        elif a.cmd == "host-console":
+            lines, off = host_console(a.id, a.since)
+            cli_emit(type="host_console", lines=lines, offset=off, running=host_running(a.id))
+        elif a.cmd == "host-run":
+            return host_run(a.id, a.java) or 0
+        elif a.cmd == "host-command":
+            host_command(a.id, a.text)
+            cli_emit(type="done")
+        elif a.cmd == "host-update":
+            host_update(a.id, a.name, a.ram, None if a.eula is None else a.eula == "yes")
+            if a.props:
+                host_set_props(a.id, json.loads(a.props))
+            cli_hosts()
+        elif a.cmd == "server-status":
+            try:
+                cli_emit(type="server_status", ok=True, **server_status(a.address))
+            except Exception as e:  # noqa: BLE001
+                cli_emit(type="server_status", ok=False, error=str(e))
+        elif a.cmd == "sync-push":
+            cli_emit(type="synced", count=sync_push(a.folder, cli_log))
+        elif a.cmd == "sync-pull":
+            cli_emit(type="synced", count=sync_pull(a.folder, cli_log))
+        elif a.cmd == "mod-compat":
+            cli_emit(type="mod_compat", **mod_compat(a.mc, a.loader, a.project))
+        elif a.cmd == "search-all":
+            cli_search_all(a.query)
+        elif a.cmd == "desktop-update-check":
+            cli_emit(type="desktop_update", **check_desktop_update())
         elif a.cmd == "skin":
             cli_skin(a.account)
         elif a.cmd == "skin-upload":
@@ -8718,8 +10910,17 @@ def main():
         sys.exit(cli_main(sys.argv[sys.argv.index("--cli") + 1:]))
     ROOT.mkdir(parents=True, exist_ok=True)
     INSTANCES.mkdir(parents=True, exist_ok=True)
+    global UI_SCALE
+    cfg0 = load_json(CONFIG, {})
+    deck = is_steam_deck()
+    UI_SCALE = float(cfg0.get("ui_scale") or (1.3 if deck else 1.0))
     root = tk.Tk()
     app = App(root)
+    if deck and "ui_scale" not in cfg0 and OS == "linux":
+        try:
+            root.attributes("-zoomed", True)
+        except tk.TclError:
+            pass
     if app.cfg.get("splash", True):
         app.splash = Splash(root)
     root.mainloop()
