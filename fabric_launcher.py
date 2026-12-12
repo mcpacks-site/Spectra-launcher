@@ -69,7 +69,7 @@ except ImportError:      # Tk is not installed: the command-line mode (--cli) st
 # --------------------------------------------------------------------------
 APP_NAME = "Spectra Launcher"
 APP_SLUG = "SpectraLauncher"
-APP_VERSION = "2.5"
+APP_VERSION = "2.7"
 CLIENT_ID = "952311fd-b915-41d2-8183-9c3b425d7d3c"
 UA = f"{APP_SLUG}/{APP_VERSION} (open-source launcher)"
 MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
@@ -7982,6 +7982,7 @@ class App:
             except Exception as e:  # noqa: BLE001
                 self.log(f"WARNING: could not update the cursor mod: {e}")
             save_instance(inst)
+            remove_legacy_title_pack(inst, self.log)
             run_hook(inst, "pre_cmd", self.log)
             self.log(f"Launching as {acct['username']}...")
             proc = subprocess.Popen(cmd, cwd=str(game_dir), stdout=subprocess.PIPE,
@@ -10062,6 +10063,22 @@ def pack_set_order(inst, ids):
     path.write_text("\n".join(lines) + "\n", "utf-8")
 
 
+LEGACY_TITLE_PACK = "Spectra Rust Edition.zip"
+
+
+def remove_legacy_title_pack(inst, log=lambda *_: None):
+    """Removes the title-screen pack that an earlier build added, if this instance still has it. Never blocks a launch."""
+    try:
+        gdir = game_dir_of(inst)
+        entry = "file/" + LEGACY_TITLE_PACK
+        current = _read_option_list(gdir / "options.txt", "resourcePacks")
+        if entry in current:
+            pack_set_order(inst, [e for e in current if e != entry and e != "vanilla"])
+        (gdir / "resourcepacks" / LEGACY_TITLE_PACK).unlink(missing_ok=True)
+    except Exception as e:  # noqa: BLE001
+        log(f"WARNING: could not tidy up a leftover pack: {e}")
+
+
 def cli_snapshots(iid):
     cli_emit(type="snapshots", snapshots=snapshot_list(cli_inst(iid)))
 
@@ -10109,6 +10126,7 @@ def cli_launch(iid, account_key=None, server=None):
     except Exception as e:  # noqa: BLE001
         cli_log(f"WARNING: could not update the cursor mod: {e}")
     save_instance(inst)
+    remove_legacy_title_pack(inst, cli_log)
     run_hook(inst, "pre_cmd", cli_log)
     cli_log(f"Launching as {acct['username']}...")
     proc = subprocess.Popen(cmd, cwd=str(game_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

@@ -470,7 +470,7 @@ struct HomeView: View {
                             }
                             .buttonStyle(.plain).glass(cornerRadius: 18, tint: T.accent.opacity(0.5), interactive: true)
                         }
-                        if inst.perf && inst.maxAvailable && inst.perfLevel != "max" {
+                        if inst.maxAvailable && inst.perfLevel != "max" {
                             Button { store.boostMax(inst) } label: {
                                 Label("Maximum boost", systemImage: "bolt.horizontal.fill").font(.system(size: 14, weight: .semibold))
                                     .padding(.horizontal, 18).frame(height: 54)

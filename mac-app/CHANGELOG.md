@@ -1,5 +1,8 @@
 # Spectra for Mac: what's new
 
+## 1.5.2
+- Maintenance release: removes the experimental title-screen pack that 1.5.1 could add, if your instances have it.
+
 ## 1.5.0
 - Maximum boost: one extra step on top of Spectra Boost (Fabric instances). Adds C2ME (chunk generation across more CPU cores), ScalableLux (faster lighting), Noisium (faster terrain noise) and MoreCulling. Mods that don't exist for your Minecraft version are skipped.
 
