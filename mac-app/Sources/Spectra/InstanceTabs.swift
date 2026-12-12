@@ -78,6 +78,9 @@ struct ContentTab: View {
                     if kind == "mods" && ["fabric", "quilt", "forge", "neoforge"].contains(inst.loader) && !inst.perf {
                         Button("Add performance mods") { store.boost(inst) }.glassButton().controlSize(.small)
                     }
+                    if kind == "mods" && inst.perf && inst.maxAvailable && inst.perfLevel != "max" {
+                        Button("Maximum boost") { store.boostMax(inst) }.glassButton().controlSize(.small)
+                    }
                     Button("Folder") { store.openContentFolder(inst, kind: kind) }.glassButton().controlSize(.small)
                 }
             }

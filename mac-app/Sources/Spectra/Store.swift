@@ -15,6 +15,8 @@ struct Instance: Identifiable, Hashable {
     var perf: Bool
     var java: String
     var jvmArgs: String
+    var perfLevel: String
+    var maxAvailable: Bool
     var favorite: Bool
     var group: String
     var packTracked: Bool
@@ -38,6 +40,8 @@ struct Instance: Identifiable, Hashable {
         perf = (d["perf"] as? NSNumber)?.boolValue ?? false
         java = d["java"] as? String ?? ""
         jvmArgs = d["jvm_args"] as? String ?? ""
+        perfLevel = d["perf_level"] as? String ?? ""
+        maxAvailable = (d["max_available"] as? NSNumber)?.boolValue ?? false
         favorite = (d["favorite"] as? NSNumber)?.boolValue ?? false
         group = d["group"] as? String ?? ""
         packTracked = (d["pack_tracked"] as? NSNumber)?.boolValue ?? false
@@ -573,6 +577,17 @@ final class Store: ObservableObject {
     }
 
     func boost(_ inst: Instance) { runBusy("Adding Spectra Boost…", ["boost", inst.id]) }
+
+    /// Adds the extra performance mods (parallel chunk generation, lighting, noise, culling) after a confirmation.
+    func boostMax(_ inst: Instance) {
+        let a = NSAlert()
+        a.messageText = "Maximum boost for “\(inst.name)”?"
+        a.informativeText = "Adds C2ME (chunk generation on more CPU cores), ScalableLux (faster lighting), Noisium (faster terrain noise) and MoreCulling on top of the normal performance mods.\n\nThey change how the game computes things, so if a world or another mod misbehaves, remove them from the Mods tab. Any that don't exist for this Minecraft version are skipped."
+        a.addButton(withTitle: "Add them")
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        runBusy("Adding maximum boost…", ["boost", inst.id, "--level", "max"])
+    }
 
     func delete(_ inst: Instance) {
         Task {

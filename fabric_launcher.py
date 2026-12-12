@@ -69,7 +69,7 @@ except ImportError:      # Tk is not installed: the command-line mode (--cli) st
 # --------------------------------------------------------------------------
 APP_NAME = "Spectra Launcher"
 APP_SLUG = "SpectraLauncher"
-APP_VERSION = "2.4"
+APP_VERSION = "2.5"
 CLIENT_ID = "952311fd-b915-41d2-8183-9c3b425d7d3c"
 UA = f"{APP_SLUG}/{APP_VERSION} (open-source launcher)"
 MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
@@ -795,25 +795,39 @@ PERF_MODS = {   # Modrinth project slugs, per loader
     "neoforge": ["sodium", "lithium", "ferrite-core", "modernfix", "immediatelyfast", "entityculling"],
     "forge": ["embeddium", "ferrite-core", "modernfix", "entityculling"],
 }
+# "Maximum" adds mods that spread chunk generation over more cores and speed up lighting and culling. They change how
+# the game computes things, so they're opt-in; each is skipped (with a note) if it has no build for this version.
+PERF_MODS_MAX = {
+    "fabric": ["c2me-fabric", "scalablelux", "noisium", "moreculling"],
+}
 PERF_JVM = ("-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=50 -XX:+UnlockExperimentalVMOptions "
             "-XX:+DisableExplicitGC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:G1HeapRegionSize=16M "
             "-XX:+PerfDisableSharedMem")
 
 
-def install_perf_mods(inst, log):
-    """Install the curated performance mods for this instance's loader (plus their required dependencies)."""
+def install_perf_mods(inst, log, level="balanced"):
+    """Install the curated performance mods for this instance's loader (plus their required dependencies).
+    level 'max' also adds PERF_MODS_MAX. Returns {'installed': [...], 'failed': [(slug, reason)], 'level': ...}."""
     loader = loader_of(inst)
-    slugs = PERF_MODS.get(loader)
+    slugs = list(PERF_MODS.get(loader) or [])
     if not slugs:
         raise IOError("Vanilla instances can't use performance mods. Create a Fabric, Quilt, Forge or NeoForge instance.")
+    if level == "max":
+        slugs += PERF_MODS_MAX.get(loader, [])
     mods = inst.setdefault("mods", {})
     seen = set()
+    report = {"installed": [], "failed": [], "level": level}
     for slug in slugs:
         try:
             install_project(inst["version"], slug, game_dir_of(inst) / "mods", mods, log, seen, loader)
+            report["installed"].append(slug)
         except Exception as e:  # noqa: BLE001
+            report["failed"].append((slug, str(e)))
             log(f"WARNING: could not install {slug}: {e}")
+    inst["perf_flags"] = True
+    inst["perf_level"] = "max" if level == "max" and PERF_MODS_MAX.get(loader) else "balanced"
     save_instance(inst)
+    return report
 
 
 # --------------------------------------------------------------------------
@@ -5066,6 +5080,8 @@ class ContentTab(tk.Frame):
             "primary", h=42).pack(side="right")
         if kind == "mods":
             Btn(foot, "Add performance mods", self.perf, "secondary", h=42).pack(side="right", padx=(0, 8))
+            if loader_of(self.inst) in PERF_MODS_MAX:
+                Btn(foot, "Maximum boost", lambda: self.perf("max"), "secondary", h=42).pack(side="right", padx=(0, 8))
             Btn(foot, "Check for updates", self.check_updates, "secondary", h=42).pack(side="right", padx=(0, 8))
             Btn(foot, "Profiles", self.profiles_menu, "secondary", h=42).pack(side="right", padx=(0, 8))
         if kind == "resourcepack":
@@ -5206,15 +5222,22 @@ class ContentTab(tk.Frame):
         self.app.bg(lambda: find_mod_updates(self.inst), done,
                     lambda e: self.winfo_exists() and self.msg.config(text=f"Could not check: {e}"))
 
-    def perf(self):
+    def perf(self, level="balanced"):
+        if level == "max" and not messagebox.askyesno(
+                "Maximum boost", "Adds C2ME (chunk generation on more CPU cores), ScalableLux (faster lighting), Noisium "
+                "(faster terrain noise) and MoreCulling on top of the normal performance mods.\n\nThese change how the game "
+                "computes things, so if a world or another mod misbehaves, remove them from this tab. Continue?", parent=self):
+            return
         self.msg.config(text="Installing performance mods…")
 
-        def done(_r):
+        def done(rep):
             if self.winfo_exists():
                 self.reload()
-                self.msg.config(text="Performance mods installed. Restart the game if it is running.")
+                bad = ", ".join(m for m, _r in rep["failed"])
+                self.msg.config(text="Performance mods installed. Restart the game if it is running."
+                                + (f" Not available for this version: {bad}." if bad else ""))
             self.app.refresh_instances()
-        self.app.bg(lambda: install_perf_mods(self.inst, self.app.log), done,
+        self.app.bg(lambda: install_perf_mods(self.inst, self.app.log, level), done,
                     lambda e: self.winfo_exists() and self.msg.config(text=f"Could not install: {e}"))
 
     # ---- search sources
@@ -8229,6 +8252,8 @@ def cli_instance_dict(i):
             "java": i.get("java", ""), "jvm_args": i.get("jvm_args", ""),
             "favorite": bool(i.get("favorite")), "group": i.get("group", ""),
             "pack_tracked": bool((i.get("modpack") or {}).get("project")),
+            "perf_level": i.get("perf_level", "balanced" if i.get("perf_flags") else ""),
+            "max_available": loader_of(i) in PERF_MODS_MAX,
             "pre_cmd": i.get("pre_cmd", ""), "post_cmd": i.get("post_cmd", ""), "env": i.get("env", ""),
             "hide_launcher": bool(i.get("hide_launcher")),
             "profiles": len(i.get("profiles") or {})}
@@ -10504,6 +10529,7 @@ def cli_main(argv):
     p.add_argument("id")
     p = sub.add_parser("boost")
     p.add_argument("id")
+    p.add_argument("--level", choices=("balanced", "max"), default="balanced")
     p = sub.add_parser("versions")
     p.add_argument("--loader", default="fabric")
     p = sub.add_parser("search")
@@ -10638,9 +10664,8 @@ def cli_main(argv):
             inst = load_json(INSTANCES / a.id / "instance.json", None)
             if not inst:
                 raise IOError("That instance no longer exists.")
-            inst["perf_flags"] = True
-            save_instance(inst)
-            install_perf_mods(inst, cli_log)
+            rep_ = install_perf_mods(inst, cli_log, a.level)
+            cli_emit(type="boost_report", installed=rep_["installed"], failed=[{"mod": m, "reason": r} for m, r in rep_["failed"]])
             cli_emit(type="instance", instance=cli_instance_dict(load_json(INSTANCES / a.id / "instance.json", inst)))
         elif a.cmd == "versions":
             cli_emit(type="versions", loader=a.loader,

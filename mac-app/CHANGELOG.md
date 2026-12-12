@@ -1,5 +1,8 @@
 # Spectra for Mac: what's new
 
+## 1.5.0
+- Maximum boost: one extra step on top of Spectra Boost (Fabric instances). Adds C2ME (chunk generation across more CPU cores), ScalableLux (faster lighting), Noisium (faster terrain noise) and MoreCulling. Mods that don't exist for your Minecraft version are skipped.
+
 ## 1.4.0
 - Servers: host your own Minecraft server. Pick Vanilla, Fabric or Paper and Spectra downloads the official server software, installs the right Java, and runs it in the background. Start and stop it, watch the live console, send commands, and change its settings. Servers keep running if you close Spectra.
 - Live status for servers you host (players online).
