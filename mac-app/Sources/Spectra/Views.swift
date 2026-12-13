@@ -62,6 +62,7 @@ struct RootView: View {
         }
         .sheet(isPresented: $store.showSignIn) { SignInSheet() }
         .sheet(isPresented: $store.showNew) { NewInstanceSheet() }
+        .sheet(isPresented: $store.showSecret) { SecretGameSheet() }
         .sheet(item: $store.editing) { EditInstanceSheet(inst: $0) }
         .sheet(item: $store.draft) { SkinMakerView(ed: $0) }
         .sheet(item: $store.crash) { CrashSheet(info: $0) }

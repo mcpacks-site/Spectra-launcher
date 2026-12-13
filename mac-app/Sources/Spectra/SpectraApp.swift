@@ -42,7 +42,7 @@ struct SpectraApp: App {
                 .environmentObject(store)
                 .frame(minWidth: 980, minHeight: 640)
                 .preferredColorScheme(store.theme == "light" ? .light : .dark)
-                .task { store.refresh(); await store.loadCursors() }
+                .task { store.refresh(); store.installSecretKeys(); await store.loadCursors() }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 740)

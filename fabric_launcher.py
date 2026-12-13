@@ -69,7 +69,7 @@ except ImportError:      # Tk is not installed: the command-line mode (--cli) st
 # --------------------------------------------------------------------------
 APP_NAME = "Spectra Launcher"
 APP_SLUG = "SpectraLauncher"
-APP_VERSION = "2.7"
+APP_VERSION = "2.8"
 CLIENT_ID = "952311fd-b915-41d2-8183-9c3b425d7d3c"
 UA = f"{APP_SLUG}/{APP_VERSION} (open-source launcher)"
 MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
@@ -7016,6 +7016,132 @@ class HostPage(tk.Frame):
             self.run(lambda: host_delete(x["id"]))
 
 
+# ---- a hidden arcade game (Konami code from the main window) ----------------------------------------------------------
+KONAMI = ("Up", "Up", "Down", "Down", "Left", "Right", "Left", "Right", "b", "a")
+
+
+class GhostCatch:
+    """Catch gems, dodge red glitch blocks. Pure game logic (no UI), so it can be tested without a window.
+    Coordinates are 0..1 across and down the play field."""
+    PLAYER_Y, PLAYER_SPEED, PLAYER_HALF, HIT_BAND = 0.9, 0.95, 0.07, (0.84, 0.97)
+
+    def __init__(self, rng=None):
+        import random
+        self.rng = rng or random.Random()
+        self.reset()
+
+    def reset(self):
+        self.x, self.score, self.lives, self.time = 0.5, 0, 3, 0.0
+        self.items, self.spawn_in, self.over, self.flash = [], 0.6, False, 0.0
+        self.left = self.right = False
+
+    def speed(self):
+        return min(0.95, 0.34 + 0.015 * self.score)
+
+    def interval(self):
+        return max(0.26, 0.75 - 0.012 * self.score)
+
+    def update(self, dt):
+        if self.over:
+            return
+        dt = min(dt, 0.05)
+        self.time += dt
+        self.flash = max(0.0, self.flash - dt)
+        self.x += (int(self.right) - int(self.left)) * self.PLAYER_SPEED * dt
+        self.x = min(1 - self.PLAYER_HALF, max(self.PLAYER_HALF, self.x))
+        self.spawn_in -= dt
+        if self.spawn_in <= 0:
+            self.spawn_in = self.interval()
+            bad = self.rng.random() < min(0.45, 0.25 + 0.006 * self.score)
+            self.items.append({"x": self.rng.uniform(0.06, 0.94), "y": -0.03, "bad": bad})
+        keep = []
+        for it in self.items:
+            it["y"] += self.speed() * dt
+            lo, hi = self.HIT_BAND
+            if lo <= it["y"] <= hi and abs(it["x"] - self.x) < self.PLAYER_HALF + 0.03:
+                if it["bad"]:
+                    self.lives -= 1
+                    self.flash = 0.35
+                    if self.lives <= 0:
+                        self.over = True
+                else:
+                    self.score += 1
+                continue
+            if it["y"] < 1.05:
+                keep.append(it)
+        self.items = keep
+
+
+class SecretGameDialog(Dialog):
+    def __init__(self, app):
+        super().__init__(app, "Ghost Catch", 440, 620)
+        self.game = GhostCatch()
+        self.best = int(app.cfg.get("secret_best", 0))
+        self.canvas = tk.Canvas(self, bg=C["sunk"], highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        for key, val in (("Left", "left"), ("a", "left"), ("Right", "right"), ("d", "right")):
+            self.bind(f"<KeyPress-{key}>", lambda _e, v=val: setattr(self.game, v, True))
+            self.bind(f"<KeyRelease-{key}>", lambda _e, v=val: setattr(self.game, v, False))
+        self.bind("<space>", lambda _e: self.game.over and self.new_round())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.last = time.time()
+        self.after(100, self.tick)
+
+    def new_round(self):
+        self.game.reset()
+        self.last = time.time()
+
+    def tick(self):
+        if not self.winfo_exists():
+            return
+        now = time.time()
+        g = self.game
+        was_over = g.over
+        g.update(now - self.last)
+        self.last = now
+        if g.over and not was_over and g.score > self.best:
+            self.best = g.score
+            self.app.cfg["secret_best"] = self.best
+            self.app.save_cfg()
+        self.draw()
+        self.after(16, self.tick)
+
+    def draw(self):
+        cv, g = self.canvas, self.game
+        W, H = max(cv.winfo_width(), 50), max(cv.winfo_height(), 50)
+        cv.delete("all")
+        cv.configure(bg=C["sunk"] if g.flash <= 0 else "#3a1020")
+        for i in range(40):                                  # slow drifting stars
+            sx = (i * 97 % 100) / 100 * W
+            sy = ((i * 53 % 100) / 100 * H + g.time * (6 + i % 5) * 4) % H
+            cv.create_rectangle(sx, sy, sx + 2, sy + 2, fill=C["line2"], width=0)
+        for it in g.items:
+            x, y = it["x"] * W, it["y"] * H
+            if it["bad"]:
+                cv.create_rectangle(x - 13, y - 13, x + 13, y + 13, fill=C["danger"], outline="#7a1f2b", width=2)
+                cv.create_line(x - 7, y - 7, x + 7, y + 7, fill="#7a1f2b", width=2)
+                cv.create_line(x - 7, y + 7, x + 7, y - 7, fill="#7a1f2b", width=2)
+            else:
+                cv.create_polygon(x, y - 14, x + 11, y, x, y + 14, x - 11, y, fill=C["accent2"], outline=C["accent"], width=2)
+        px, py = g.x * W, g.PLAYER_Y * H
+        cv.create_oval(px - 22, py - 24, px + 22, py + 12, fill="#f3f0fb", outline="")        # ghost body
+        cv.create_polygon(px - 22, py - 4, px + 22, py - 4, px + 22, py + 22, px + 11, py + 12, px, py + 22,
+                          px - 11, py + 12, px - 22, py + 22, fill="#f3f0fb", outline="")
+        cv.create_oval(px - 11, py - 12, px - 3, py - 2, fill="#101018", outline="")
+        cv.create_oval(px + 3, py - 12, px + 11, py - 2, fill="#101018", outline="")
+        cv.create_text(16, 14, anchor="nw", text=f"GEMS {g.score}", fill=C["text"], font=font(14, "bold"))
+        cv.create_text(W - 16, 14, anchor="ne", text=f"BEST {self.best}", fill=C["muted"], font=font(11))
+        cv.create_text(W - 16, 38, anchor="ne", text="♥ " * g.lives, fill=C["danger"], font=font(13))
+        if g.time < 4 and not g.over:
+            cv.create_text(W / 2, H * 0.45, text="← → or A D to move\nCatch gems, dodge red blocks",
+                           fill=C["muted"], font=font(11), justify="center")
+        if g.over:
+            cv.create_text(W / 2, H * 0.4, text="GAME OVER", fill=C["text"], font=font(26, "bold"))
+            cv.create_text(W / 2, H * 0.4 + 40, text=f"{g.score} gems" + ("  •  new best!" if g.score >= self.best and g.score else ""),
+                           fill=C["accent"], font=font(13))
+            cv.create_text(W / 2, H * 0.4 + 76, text="Space to play again  •  Esc to close", fill=C["muted"], font=font(10))
+
+
 class SettingsPage(tk.Frame):
     def __init__(self, master, app):
         super().__init__(master, bg=C["bg"])
@@ -7218,6 +7344,8 @@ class App:
                 self.set_versions, lambda e: self.log(f"Could not load version list: {e}"))
         for seq in ("<Control-k>", "<Command-k>"):
             root.bind(seq, lambda _e: self.open_search())
+        self._konami = []
+        root.bind_all("<Key>", self.konami_key, add="+")
         root.bind("<Up>", lambda _e: self.key_nav(-1))
         root.bind("<Down>", lambda _e: self.key_nav(1))
         root.bind("<Return>", lambda _e: self.key_nav(0))
@@ -7225,6 +7353,16 @@ class App:
         if self.cfg.get("update_check", True):
             self.check_for_update(quiet=True)
         root.after(100, self.poll)
+
+    def konami_key(self, e):
+        """The hidden game: up up down down left right left right b a, from the main window."""
+        if self.root.grab_current():
+            self._konami.clear()
+            return
+        self._konami = (self._konami + [e.keysym])[-len(KONAMI):]
+        if tuple(self._konami) == KONAMI:
+            self._konami.clear()
+            SecretGameDialog(self)
 
     def open_search(self):
         if not self.root.grab_current():

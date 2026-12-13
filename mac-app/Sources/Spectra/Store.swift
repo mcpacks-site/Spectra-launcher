@@ -325,6 +325,9 @@ final class Store: ObservableObject {
     @Published var showSignIn = false
     @Published var device: DeviceInfo?
     @Published var showNew = false
+    @Published var showSecret = false
+    var konamiKeys: [UInt16] = []
+    var keyMonitor: Any?
     @Published var accent = "green"
     @Published var theme = "dark"
     @Published var splashEnabled = true

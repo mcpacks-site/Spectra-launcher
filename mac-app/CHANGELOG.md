@@ -1,5 +1,8 @@
 # Spectra for Mac: what's new
 
+## 1.5.3
+- A small hidden extra. Nothing to configure. (Also tidies up anything left by the retired experimental title pack.)
+
 ## 1.5.2
 - Maintenance release: removes the experimental title-screen pack that 1.5.1 could add, if your instances have it.
 
