@@ -69,7 +69,7 @@ except ImportError:      # Tk is not installed: the command-line mode (--cli) st
 # --------------------------------------------------------------------------
 APP_NAME = "Spectra Launcher"
 APP_SLUG = "SpectraLauncher"
-APP_VERSION = "2.8"
+APP_VERSION = "2.9"
 CLIENT_ID = "952311fd-b915-41d2-8183-9c3b425d7d3c"
 UA = f"{APP_SLUG}/{APP_VERSION} (open-source launcher)"
 MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
@@ -1811,13 +1811,194 @@ def spec(cv, x1, y1, x2, y2, r, base, tags=None, k=0.5):
     cv.create_line(x1 + r * 0.85, y2 - 1.5, x2 - r * 0.85, y2 - 1.5, fill=mix(base, "#000000", 0.22), tags=tags)
 
 
-def glass_panel(cv, x1, y1, x2, y2, r, base, lift=0.16, tags=None):
+def glass_panel(cv, x1, y1, x2, y2, r, base, lift=0.16, tags=None, tint=None):
     """A frosted-glass look: gradient body (lighter at the top), bright rim, specular top edge."""
+    if GLASS.paint(cv, x1, y1, x2, y2, r, base, lift, tags, tint):
+        return
     w, h = max(2, int(x2 - x1)), max(2, int(y2 - y1))
     top, bot = mix(base, "#ffffff", lift), mix(base, "#ffffff", lift * 0.22)
     cv.create_image(x1, y1, anchor="nw", image=grad_image(cv, w, h, top, bot, r, vertical=True), tags=tags)
     rrect(cv, x1 + 0.5, y1 + 0.5, x2 - 0.5, y2 - 0.5, r, fill="", outline=mix(base, "#ffffff", 0.36), tags=tags)
     spec(cv, x1, y1, x2, y2, r, top, tags, 0.6)
+
+
+# --------------------------------------------------------------------------
+# Liquid glass (optional)
+# A small Rust library (spectra_glass) draws the sunset backdrop and the glass panels over it:
+# the panels blur what is behind them, bend it near their edges and catch the light. If the
+# library isn't next to the launcher, or the setting is off, the older flat glass is drawn.
+# --------------------------------------------------------------------------
+class GlassEngine:
+    ABI = 1
+    NAMES = {"windows": "spectra_glass.dll", "osx": "libspectra_glass.dylib", "linux": "libspectra_glass.so"}
+
+    def __init__(self):
+        self.lib, self.error, self.enabled = None, "", True
+        self._scenes, self._panels = {}, {}
+        self._sky = ()
+
+    # ---- loading
+    def candidates(self):
+        name = self.NAMES.get(OS, "libspectra_glass.so")
+        dirs = []
+        env = os.environ.get("SPECTRA_GLASS")
+        if env:
+            dirs.append(Path(env))
+        if getattr(sys, "_MEIPASS", None):
+            dirs.append(Path(sys._MEIPASS))
+        if getattr(sys, "frozen", False):
+            dirs.append(Path(sys.executable).parent)
+        dirs.append(Path(__file__).resolve().parent)
+        out = []
+        for d in dirs:
+            out.append(d if d.suffix in (".dll", ".so", ".dylib") else d / name)
+        return out
+
+    def load(self):
+        import ctypes
+        self.lib, self.error = None, ""
+        for path in self.candidates():
+            if not path.is_file():
+                continue
+            try:
+                lib = ctypes.CDLL(str(path))
+                lib.sg_abi.restype = ctypes.c_uint32
+                if lib.sg_abi() != self.ABI:
+                    self.error = "The glass library is from a different version."
+                    continue
+                self._bind(lib, ctypes)
+                self.lib = lib
+                return True
+            except Exception as e:  # noqa: BLE001
+                self.error = f"Couldn't load the glass library: {e}"
+        return False
+
+    def _bind(self, lib, ct):
+        F, I, U = ct.c_float, ct.c_int32, ct.c_uint32
+
+        class SceneParams(ct.Structure):
+            _fields_ = [("abi", U), ("w", I), ("h", I), ("nav_h", I), ("hero_h", I), ("seed", U), ("n_stops", I),
+                        ("stars", I), ("stops", F * 20), ("sun_cols", F * 15), ("mid_col", F * 3),
+                        ("front_col", F * 3), ("win_col", F * 3)]
+
+        class PanelParams(ct.Structure):
+            _fields_ = [("abi", U), ("x", I), ("y", I), ("w", I), ("h", I), ("radius", F), ("bezel", F),
+                        ("refract", F), ("chroma", F), ("tint", F * 3), ("tint_a", F), ("rim", F), ("gloss", F),
+                        ("frost", F)]
+
+        self.SceneParams, self.PanelParams, self.ct = SceneParams, PanelParams, ct
+        sz = ct.c_size_t
+        lib.sg_scene.argtypes = [ct.POINTER(SceneParams), ct.c_void_p, sz]
+        lib.sg_blur.argtypes = [ct.c_void_p, I, I, I, ct.c_void_p, sz]
+        lib.sg_panel.argtypes = [ct.POINTER(PanelParams), ct.c_void_p, ct.c_void_p, I, I, ct.c_void_p, sz]
+        for f in (lib.sg_scene, lib.sg_blur, lib.sg_panel):
+            f.restype = I
+
+    @property
+    def active(self):
+        return bool(self.lib and self.enabled)
+
+    # ---- images
+    @staticmethod
+    def _png(rgba, w, h):
+        raw = b"".join(b"\x00" + rgba[y * w * 4:(y + 1) * w * 4] for y in range(h))
+        def chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
+
+    def _photo(self, master, rgba, w, h):
+        return tk.PhotoImage(master=master, data=base64.b64encode(self._png(rgba, w, h)))
+
+    # ---- backdrop
+    def scene(self, master, w):
+        """The backdrop (sky, stars, sun, skyline) at width w, plus its blurred copies. None if drawing failed."""
+        ct = self.ct
+        w = max(64, ((int(w) + 31) // 32) * 32)
+        h = NAVH + HERO
+        key = (w, C.get("tint", 1.0), C["bg"])
+        hit = self._scenes.get(key)
+        if hit:
+            return hit
+        p = self.SceneParams()
+        p.abi, p.w, p.h, p.nav_h, p.hero_h, p.seed = self.ABI, w, h, NAVH, HERO, 0
+        stops = sky_stops()
+        p.n_stops, p.stars = len(stops), 0 if C.get("tint", 1.0) == 0.0 else 1
+        for i, (pos, col) in enumerate(stops):
+            p.stops[i * 4] = pos
+            for k, v in enumerate(hex_rgb(col)):
+                p.stops[i * 4 + 1 + k] = v
+        cy = HERO - 70
+        halos = [mix(sky_at(NAVH + cy), "#ffb36b", k) for k in (0.10, 0.18, 0.30)] + ["#ffbe73"]
+        for i, col in enumerate(halos + ["#ffbe73"]):
+            for k, v in enumerate(hex_rgb(col)):
+                p.sun_cols[i * 3 + k] = v
+        for arr, col in ((p.mid_col, mix(sky_at(NAVH + HERO), C["bg"], 0.55)), (p.front_col, C["bg"]), (p.win_col, "#ffbf6b")):
+            for k, v in enumerate(hex_rgb(col)):
+                arr[k] = v
+        n = w * h * 4
+        sharp, soft, frost = (ct.create_string_buffer(n) for _ in range(3))
+        if self.lib.sg_scene(ct.byref(p), sharp, n) != 0:
+            return None
+        if self.lib.sg_blur(sharp, w, h, 3, soft, n) != 0 or self.lib.sg_blur(sharp, w, h, 14, frost, n) != 0:
+            return None
+        rec = {"key": key, "w": w, "h": h, "soft": soft, "frost": frost, "img": self._photo(master, sharp.raw, w, h)}
+        if len(self._scenes) >= 6:
+            self._scenes.pop(next(iter(self._scenes)))
+            self._panels.clear()
+        self._scenes[key] = rec
+        return rec
+
+    def backdrop(self, cv, w, ox, oy):
+        """Draw the backdrop on a canvas whose top-left sits at (ox, oy) in scene coordinates. False = draw it the old way."""
+        cv._glass_scene = None
+        if not self.active:
+            return False
+        try:
+            sc = self.scene(cv, w)
+        except Exception:  # noqa: BLE001
+            sc = None
+        if not sc:
+            return False
+        cv._glass_scene, cv.glass_origin = sc, (ox, oy)
+        cv.create_image(-ox, -oy, anchor="nw", image=sc["img"])
+        return True
+
+    # ---- panels
+    def paint(self, cv, x1, y1, x2, y2, r, base, lift, tags, tint=None):
+        sc = getattr(cv, "_glass_scene", None)
+        if not (self.active and sc):
+            return False
+        ox, oy = cv.glass_origin
+        w, h = max(2, int(x2 - x1)), max(2, int(y2 - y1))
+        key = (sc["key"], int(x1) + ox, int(y1) + oy, w, h, int(r), base, round(lift, 3), tint)
+        img = self._panels.get(key)
+        if img is None:
+            ct = self.ct
+            p = self.PanelParams()
+            p.abi, p.x, p.y, p.w, p.h = self.ABI, int(x1) + ox, int(y1) + oy, w, h
+            p.radius, p.bezel = r, min(16.0, h / 2.0)
+            p.refract, p.chroma = 9.0, 0.08
+            for k, v in enumerate(hex_rgb(base)):
+                p.tint[k] = v
+            ta = tint if tint is not None else 0.10 + 1.3 * lift
+            if C.get("tint", 1.0) == 0.0:          # the pale light-theme sky needs a darker pane for the white labels
+                ta = ta * 1.9 + 0.12
+            p.tint_a = max(0.0, min(0.78, ta))
+            p.rim, p.gloss, p.frost = 1.0, 0.10 + lift * 0.4, 0.85
+            n = w * h * 4
+            out = ct.create_string_buffer(n)
+            if self.lib.sg_panel(ct.byref(p), sc["soft"], sc["frost"], sc["w"], sc["h"], out, n) != 0:
+                return False
+            if len(self._panels) > 160:
+                self._panels.pop(next(iter(self._panels)))
+            img = self._photo(cv, out.raw, w, h)
+            self._panels[key] = img
+        cv.create_image(x1, y1, anchor="nw", image=img, tags=tags)
+        return True
+
+
+GLASS = GlassEngine()
 
 
 def _bg_of(w):
@@ -2857,12 +3038,15 @@ def inst_icon(master, inst, size, radius):
 NAVH, HERO = 64, 300
 
 
+def sky_stops():
+    if C.get("tint", 1.0) == 0.0:
+        return [(0.0, "#7f9cf2"), (0.45, "#b39af0"), (0.75, "#f4a3b5"), (1.0, "#ffd0a0")]
+    return [(0.0, "#0d0824"), (0.4, "#241150"), (0.7, "#6a2a78"), (0.88, "#d4566f"), (1.0, "#ff9b5e")]
+
+
 def sky_at(y):
     """Colour of the sunset sky at a vertical position (0 .. NAVH + HERO)."""
-    if C.get("tint", 1.0) == 0.0:
-        stops = [(0.0, "#7f9cf2"), (0.45, "#b39af0"), (0.75, "#f4a3b5"), (1.0, "#ffd0a0")]
-    else:
-        stops = [(0.0, "#0d0824"), (0.4, "#241150"), (0.7, "#6a2a78"), (0.88, "#d4566f"), (1.0, "#ff9b5e")]
+    stops = sky_stops()
     f = max(0.0, min(1.0, y / float(NAVH + HERO)))
     for (a, ca), (b, cb) in zip(stops, stops[1:]):
         if f <= b:
@@ -2934,7 +3118,8 @@ class TopBar(tk.Canvas):
         cv = self
         cv.delete("all")
         w = max(cv.winfo_width(), 700)
-        paint_sky(cv, 0, NAVH, w, 0)
+        if not GLASS.backdrop(cv, w, 0, 0):
+            paint_sky(cv, 0, NAVH, w, 0)
         base = mix(sky_at(32), "#000000", 0.5)
         f = font(10, "bold")
         widths = [text_width(t, f) + 30 for _k, t in self.ITEMS]
@@ -2945,9 +3130,9 @@ class TopBar(tk.Canvas):
             tag = "nav_" + key
             act, hov = key == self.active, key == self.hover
             if act:
-                glass_panel(cv, x, y0 + 4, x + wd, y1 - 4, 16, mix(base, C["accent"], 0.5), 0.14, tag)
+                glass_panel(cv, x, y0 + 4, x + wd, y1 - 4, 16, mix(base, C["accent"], 0.85 if GLASS.active else 0.5), 0.14, tag, tint=0.62)
             elif hov:
-                glass_panel(cv, x, y0 + 4, x + wd, y1 - 4, 16, mix(base, "#ffffff", 0.06), 0.10, tag)
+                glass_panel(cv, x, y0 + 4, x + wd, y1 - 4, 16, mix(base, "#ffffff", 0.06), 0.10, tag, tint=0.16)
             cv.create_text(x + wd / 2, NAVH / 2, text=text, fill="#ffffff" if (act or hov) else "#c9c2e0", font=f, tags=tag)
             cv.tag_bind(tag, "<Button-1>", lambda _e, k=key: self.app.show_page(k))
             cv.tag_bind(tag, "<Enter>", lambda _e, k=key: (self.config(cursor="hand2"), self._hover(k)))
@@ -3092,8 +3277,9 @@ class HomePage(tk.Frame):
         cv = self.hero
         cv.delete("all")
         w = max(cv.winfo_width(), 700)
-        paint_sky(cv, NAVH, NAVH + HERO, w, NAVH)
-        paint_horizon(cv, w, NAVH)
+        if not GLASS.backdrop(cv, w, 0, NAVH):
+            paint_sky(cv, NAVH, NAVH + HERO, w, NAVH)
+            paint_horizon(cv, w, NAVH)
         inst = self.app.instance_by_id(self.app.sel_id)
         shade = mix(sky_at(NAVH + 40), "#000000", 0.5)
 
@@ -3126,6 +3312,8 @@ class HomePage(tk.Frame):
             cv.create_window(40, 172, anchor="nw", window=self.app.hero_play)
             vb = self.ver_box
             vb.delete("all")
+            vb._glass_scene = getattr(cv, "_glass_scene", None)
+            vb.glass_origin = (228, NAVH + 172)
             glass_panel(vb, 0, 0, 210, 52, 16, shade, 0.16)
             vb.create_text(18, 17, text="VERSION", anchor="w", fill="#c9c2e0", font=font(7, "bold"))
             vb.create_text(18, 35, text=fit_text(f"{inst['version']}  ·  {loader_label(inst)}", font(10, "bold"), 176),
@@ -7195,7 +7383,7 @@ class SettingsPage(tk.Frame):
         Btn(c, "Get a free key", lambda: webbrowser.open("https://console.curseforge.com/"), "secondary", h=34,
             bg=C["card"]).pack(anchor="w", pady=(10, 0))
 
-        st = Card(body, height=170)
+        st = Card(body, height=240)
         st.pack(fill="x", pady=(0, 14))
         self.v_splash = tk.BooleanVar(value=app.cfg.get("splash", True))
         switch_row(st.body, "Play the intro animation when Spectra opens", self.v_splash,
@@ -7203,6 +7391,12 @@ class SettingsPage(tk.Frame):
         self.v_outro = tk.BooleanVar(value=app.cfg.get("outro", True))
         switch_row(st.body, "Play an outro animation when Spectra closes", self.v_outro,
                    "Click or press any key to skip it, or close the window again.").pack(fill="x", pady=(14, 0))
+        if GLASS.lib:
+            self.v_glass = tk.BooleanVar(value=app.cfg.get("liquid_glass", True))
+            switch_row(st.body, "Liquid glass", self.v_glass,
+                       "Blurs and bends the sunset behind the menu and the buttons. Turn it off for a flat look."
+                       ).pack(fill="x", pady=(14, 0))
+            self.v_glass.trace_add("write", lambda *_: app.set_liquid_glass(bool(self.v_glass.get())))
         self.v_outro.trace_add("write", lambda *_: (app.cfg.__setitem__("outro", bool(self.v_outro.get())), app.save_cfg()))
         self.v_splash.trace_add("write", lambda *_: (app.cfg.__setitem__("splash", bool(self.v_splash.get())), app.save_cfg()))
 
@@ -7308,6 +7502,8 @@ class App:
         if self.cfg.get("curseforge_key"):
             set_cf_key(self.cfg["curseforge_key"])
         apply_theme(self.cfg.get("theme", "dark"), self.cfg.get("accent", "green"))
+        GLASS.enabled = bool(self.cfg.get("liquid_glass", True))
+        GLASS.load()
         root.report_callback_exception = self.tk_error
         root.title(WINDOW_TITLE)
         root.configure(bg=C["bg"])
@@ -7558,6 +7754,13 @@ class App:
         return f
 
     # ---- navigation
+    def set_liquid_glass(self, on):
+        self.cfg["liquid_glass"] = bool(on)
+        self.save_cfg()
+        GLASS.enabled = bool(on)
+        self.topbar.draw()
+        self.home.draw_hero()
+
     def show_page(self, name):
         if getattr(self, "page", None) == "hosting" and name != "hosting":
             self.pages["hosting"].hidden()
